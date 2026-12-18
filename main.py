@@ -43,6 +43,9 @@ def main():
             registry.deregister_modl()
             print("Deregistered modl:// protocol handler.")
             return
+        elif flag == "--check-updates":
+            import updates
+            sys.exit(updates.main(args[1:]))
 
     # Detect nxm:// or modl:// URL in argv
     link_url = ""

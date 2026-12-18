@@ -97,6 +97,33 @@ class FileInfo:
 
 
 @dataclass
+class ModFile:
+    """One entry of files.json "files" (nexus-api IFileInfo)."""
+    file_id: int
+    file_name: str
+    version: str
+    category_id: int
+    uploaded: int  # unix time, seconds
+
+
+@dataclass
+class FileUpdate:
+    """One entry of files.json "file_updates" (nexus-api IFileUpdate): the
+    author marked the new file as a newer version of the old one."""
+    old_file_id: int
+    new_file_id: int
+    old_file_name: str
+    new_file_name: str
+    uploaded: int  # of the new file; unix time, seconds
+
+
+@dataclass
+class ModFiles:
+    files: list[ModFile]
+    updates: list[FileUpdate]
+
+
+@dataclass
 class DownloadLink:
     name: str
     short_name: str
@@ -244,6 +271,35 @@ class NexusClient:
             size_in_bytes=data.get("size_in_bytes") or 0,
             mod_version=data.get("mod_version", ""),
         )
+
+    def mod_files(self, game_domain: str, mod_id: int) -> ModFiles:
+        """The files on a mod page and their update history."""
+        data = self._get(f"games/{game_domain}/mods/{mod_id}/files.json")
+        return ModFiles(
+            files=[ModFile(
+                file_id=f["file_id"],
+                file_name=f.get("file_name") or "",
+                version=f.get("version") or "",
+                category_id=f.get("category_id") or 0,
+                uploaded=f.get("uploaded_timestamp") or 0,
+            ) for f in data.get("files") or []],
+            updates=[FileUpdate(
+                old_file_id=u["old_file_id"],
+                new_file_id=u["new_file_id"],
+                old_file_name=u.get("old_file_name") or "",
+                new_file_name=u.get("new_file_name") or "",
+                uploaded=u.get("uploaded_timestamp") or 0,
+            ) for u in data.get("file_updates") or []])
+
+    def md5_search(self, game_domain: str, md5_hex: str) -> list[tuple[int, int]]:
+        """(mod ID, file ID) of every file with this MD5."""
+        try:
+            data = self._get(f"games/{game_domain}/mods/md5_search/{md5_hex}")
+        except NexusAPIError as e:
+            if e.status == 404:  # no such file
+                return []
+            raise
+        return [(r["mod"]["mod_id"], r["file_details"]["file_id"]) for r in data]
 
     def generate_download_link(self, game_domain: str, mod_id: int, file_id: int,
                                key: str = "", expires: str = "") -> list[DownloadLink]:

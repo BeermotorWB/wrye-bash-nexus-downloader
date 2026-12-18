@@ -46,7 +46,7 @@ The tests use a local HTTP server and never contact Nexus. The release workflow 
 "Wrye Bash Nexus Downloader.exe" --deregister-modl
 
 # Check the archives in a folder for newer files on Nexus. Downloads nothing;
-# writes a .wbnexus.json file beside each archive it can identify
+# writes what it finds to wbnexus.json in that folder
 "Wrye Bash Nexus Downloader.exe" --check-updates "C:/path/to/Bash Installers" skyrimspecialedition
 
 # Handle an NXM link (browser invocation)

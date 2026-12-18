@@ -1,5 +1,5 @@
-"""Update check: identifying packages, update chains, question marks, metadata
-files. All names and IDs are made up."""
+"""Update check: identifying packages, update chains, question marks, the
+results file. All names and IDs are made up."""
 import hashlib
 import json
 import os
@@ -53,7 +53,11 @@ def check(http_server, tmp_path):
 
 
 def meta(tmp_path, name):
-    return json.loads((tmp_path / (name + updates.META_EXT)).read_text(encoding="utf-8"))
+    return results(tmp_path)["packages"][name]
+
+
+def results(tmp_path):
+    return json.loads((tmp_path / updates.RESULTS_NAME).read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("name, want", [
@@ -171,7 +175,7 @@ def test_not_identified_writes_nothing(check, tmp_path):
     name = "Renamed-111-1.7z"
     report, _ = check({111: {"files": [mod_file(1, V1, "1.0")], "file_updates": []}}, [name])
     assert report.packages[0].file_id == 0
-    assert not (tmp_path / (name + updates.META_EXT)).exists()
+    assert not (tmp_path / updates.RESULTS_NAME).exists()
 
 
 def test_second_check_does_not_hash_again(check, tmp_path, monkeypatch):
@@ -184,13 +188,53 @@ def test_second_check_does_not_hash_again(check, tmp_path, monkeypatch):
     assert meta(tmp_path, name)["identified_by"] == "md5"
 
 
-def test_metadata_of_another_size_is_ignored(tmp_path):
-    path = tmp_path / V1
-    path.write_bytes(b"1234")
-    updates.write_metadata(str(path), {"format": 1, "size": 4})
-    assert updates.read_metadata(str(path))
-    path.write_bytes(b"12345")
-    assert updates.read_metadata(str(path)) is None
+def test_one_results_file(check, tmp_path):
+    other = "Other Mod-222-1-0-1600000001.7z"
+    pages = {111: {"files": [mod_file(1, V1, "1.0")], "file_updates": []},
+             222: {"files": [mod_file(5, other, "1.0")], "file_updates": []}}
+    check(pages, [V1, other])
+    data = results(tmp_path)
+    assert (data["format"], data["game_domain"]) == (1, GAME)
+    assert set(data["packages"]) == {V1, other}
+    assert sorted(os.listdir(tmp_path)) == sorted([V1, other, updates.RESULTS_NAME])
+
+
+def test_later_check_keeps_only_valid_entries(check, tmp_path):
+    """Entries of deleted archives go, those of pages that fail stay."""
+    other = "Other Mod-222-1-0-1600000001.7z"
+    pages = {111: {"files": [mod_file(1, V1, "1.0"), mod_file(2, V2, "2.0")],
+                   "file_updates": []},
+             222: {"files": [mod_file(5, other, "1.0")], "file_updates": []}}
+    check(pages, [V1, V2, other])
+    (tmp_path / V2).unlink()
+    check({**pages, 222: 403}, [])
+    assert set(results(tmp_path)["packages"]) == {V1, other}
+
+
+@pytest.mark.parametrize("content", [
+    "not json", "[]", '{"format": 2}',
+    '{"format": 1, "game_domain": "othergame", "packages": {"a.7z": {"size": 4}}}',
+    '{"format": 1, "game_domain": "examplegame", "packages": {"a.7z": {"size": 5}}}',
+    '{"format": 1, "game_domain": "examplegame", "packages": {"a.7z": 1}}',
+], ids=["broken", "not a dict", "format", "game", "size", "entry"])
+def test_unusable_results_are_ignored(tmp_path, content):
+    (tmp_path / updates.RESULTS_NAME).write_text(content, encoding="utf-8")
+    assert updates.Results(str(tmp_path), GAME, {"a.7z": 4}).packages == {}
+
+
+def test_results_survive_an_interrupted_check(check, tmp_path, monkeypatch):
+    other = "Other Mod-222-1-0-1600000001.7z"
+    page = {"files": [mod_file(1, V1, "1.0")], "file_updates": []}
+    real = updates._check_page
+
+    def interrupt(client, game, packages, *rest):
+        if packages[0].mod_id == 222:
+            raise KeyboardInterrupt
+        real(client, game, packages, *rest)
+    monkeypatch.setattr(updates, "_check_page", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        check({111: page}, [V1, other])
+    assert set(results(tmp_path)["packages"]) == {V1}
 
 
 def test_failed_page_does_not_stop_the_rest(check):

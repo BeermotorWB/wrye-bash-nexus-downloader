@@ -1,6 +1,6 @@
 """Finds newer Nexus files for the archives in a folder (a Bash Installers
-folder) and writes what it learned beside each one, as
-"<archive file name>.wbnexus.json". Downloads nothing.
+folder) and writes what it learned to one file there, wbnexus.json.
+Downloads nothing.
 
 Usage: updates.py <folder> <game domain>
 """
@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -18,7 +19,8 @@ from download_manager import file_md5, safe_filename
 from nexus_client import ModFile, ModFiles, NexusAPIError, NexusClient, RateLimitedError
 
 FORMAT = 1
-META_EXT = ".wbnexus.json"
+RESULTS_NAME = "wbnexus.json"
+SAVE_EVERY = 30  # seconds, so that a check that gets killed keeps most results
 
 # The archive types Wrye Bash reads (bash/archives.py readExts)
 ARCHIVE_EXTS = (".7z", ".zip", ".rar", ".001")
@@ -70,26 +72,52 @@ def _name_ending(name: str) -> tuple[str, ...] | None:
     return m.groups() if m else None
 
 
-# -- Metadata files --
-def read_metadata(archive_path: str) -> dict | None:
-    """The metadata beside an archive; None if missing, broken, of an unknown
-    format or about a file of another size."""
-    try:
-        with open(archive_path + META_EXT, encoding="utf-8") as f:
-            data = json.load(f)
-        if data["format"] == FORMAT and data["size"] == os.path.getsize(archive_path):
-            return data
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return None
+# -- Results file --
+class Results:
+    """The folder's wbnexus.json: what is known about each archive, by its
+    file name. Starts from what earlier checks wrote, without the archives
+    that are gone or have another size now."""
 
+    def __init__(self, folder: str, game: str, sizes: dict[str, int]):
+        self._path = os.path.join(folder, RESULTS_NAME)
+        self._game = game
+        self._saved = time.monotonic()
+        self._changed = False
+        self.packages: dict[str, dict] = {}
+        for name, entry in self._read().items():
+            if isinstance(entry, dict) and name in sizes and entry.get("size") == sizes[name]:
+                self.packages[name] = entry
 
-def write_metadata(archive_path: str, data: dict) -> None:
-    path = archive_path + META_EXT
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    def _read(self) -> dict:
+        """Empty if the file is missing, broken, of an unknown format or for
+        another game."""
+        try:
+            with open(self._path, encoding="utf-8") as f:
+                data = json.load(f)
+            if data["format"] == FORMAT and data["game_domain"] == self._game:
+                return dict(data["packages"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return {}
+
+    def put(self, name: str, entry: dict) -> None:
+        self.packages[name] = entry
+        self._changed = True
+
+    def save_if_due(self) -> None:
+        if time.monotonic() - self._saved >= SAVE_EVERY:
+            self.save()
+
+    def save(self) -> None:
+        if not self._changed:
+            return
+        tmp = self._path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"format": FORMAT, "game_domain": self._game,
+                       "packages": self.packages}, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, self._path)
+        self._saved = time.monotonic()
+        self._changed = False
 
 
 # -- Packages --
@@ -132,10 +160,11 @@ def _file_id_from_name(name: str, page: ModFiles) -> int:
     return 0
 
 
-def identify(client: NexusClient, game: str, pkg: Package, page: ModFiles) -> None:
-    """Set the package's file ID, if exactly one file fits. Never guesses."""
-    known = read_metadata(pkg.path)
-    if known and (known.get("game_domain"), known.get("mod_id")) == (game, pkg.mod_id):
+def identify(client: NexusClient, game: str, pkg: Package, page: ModFiles,
+             known: dict | None) -> None:
+    """Set the package's file ID, if exactly one file fits. Never guesses.
+    known is the package's entry from an earlier check."""
+    if known and known.get("mod_id") == pkg.mod_id:
         pkg.md5 = known.get("md5", "")
         if known.get("file_id"):
             pkg.file_id = known["file_id"]
@@ -189,11 +218,9 @@ def find_maybe(file_id: int, page: ModFiles) -> list[ModFile]:
             and f.version != own.version]
 
 
-def _metadata(game: str, pkg: Package, page: ModFiles) -> dict:
+def _entry(pkg: Package, page: ModFiles) -> dict:
     own = next((f for f in page.files if f.file_id == pkg.file_id), None)
     data = {
-        "format": FORMAT,
-        "game_domain": game,
         "mod_id": pkg.mod_id,
         "file_id": pkg.file_id,
         "version": own.version if own else "",
@@ -205,21 +232,21 @@ def _metadata(game: str, pkg: Package, page: ModFiles) -> dict:
     if pkg.md5:
         data["md5"] = pkg.md5
 
-    def entry(f: ModFile) -> dict:
+    def newer(f: ModFile) -> dict:
         return {"file_id": f.file_id, "file_name": f.file_name, "version": f.version}
     if pkg.update:
-        data["update"] = entry(pkg.update)
+        data["update"] = newer(pkg.update)
     elif pkg.maybe:
-        data["maybe"] = [entry(f) for f in pkg.maybe]
+        data["maybe"] = [newer(f) for f in pkg.maybe]
     return data
 
 
 def _check_page(client: NexusClient, game: str, packages: list[Package],
-                names: set[str]) -> None:
+                names: set[str], results: Results) -> None:
     """Check all packages that come from one mod page."""
     page = client.mod_files(game, packages[0].mod_id)
     for pkg in packages:
-        identify(client, game, pkg, page)
+        identify(client, game, pkg, page, results.packages.get(pkg.name))
     have = {p.file_id for p in packages if p.file_id}
 
     def present(f: ModFile) -> bool:
@@ -232,7 +259,7 @@ def _check_page(client: NexusClient, game: str, packages: list[Package],
             pkg.maybe = [f for f in find_maybe(pkg.file_id, page) if not present(f)]
         elif present(pkg.update):
             pkg.update = None
-        write_metadata(pkg.path, _metadata(game, pkg, page))
+        results.put(pkg.name, _entry(pkg, page))
 
 
 def check_folder(client: NexusClient, folder: str, game: str) -> Report:
@@ -243,33 +270,38 @@ def check_folder(client: NexusClient, folder: str, game: str) -> Report:
     pages: dict[int, list[Package]] = {}
     names = set()
     with os.scandir(folder) as entries:
-        archives = sorted((e.path for e in entries if e.is_file()
-                           and e.name.lower().endswith(ARCHIVE_EXTS)), key=str.lower)
-    for path in archives:
-        name = os.path.basename(path)
+        sizes = {e.name: e.stat().st_size for e in entries if e.is_file()
+                 and e.name.lower().endswith(ARCHIVE_EXTS)}
+    results = Results(folder, game, sizes)
+    for name in sorted(sizes, key=str.lower):
+        path = os.path.join(folder, name)
         names |= {_name_key(name), _name_key(strip_copy_suffix(name))}
         if mod_id := mod_id_from_name(name):
             pages.setdefault(mod_id, []).append(Package(path, mod_id))
         else:
             report.no_mod_id.append(name)
     stopped = ""
-    for packages in pages.values():
-        why = stopped
-        if not stopped:
-            try:
-                _check_page(client, game, packages, names)
-            except (RateLimitedError, requests.ConnectionError) as e:
-                why = stopped = str(e)
-            except NexusAPIError as e:
-                why = str(e)
-                if e.status == 401:
-                    stopped = why
-            except (requests.RequestException, OSError) as e:
-                why = str(e)
-        if why:
-            report.not_checked += [(p.name, why) for p in packages]
-        else:
-            report.packages += packages
+    try:
+        for packages in pages.values():
+            why = stopped
+            if not stopped:
+                try:
+                    _check_page(client, game, packages, names, results)
+                except (RateLimitedError, requests.ConnectionError) as e:
+                    why = stopped = str(e)
+                except NexusAPIError as e:
+                    why = str(e)
+                    if e.status == 401:
+                        stopped = why
+                except (requests.RequestException, OSError) as e:
+                    why = str(e)
+            if why:
+                report.not_checked += [(p.name, why) for p in packages]
+            else:
+                report.packages += packages
+            results.save_if_due()
+    finally:
+        results.save()
     return report
 
 
@@ -285,7 +317,11 @@ def main(args: list[str]) -> int:
     if not cfg.api_key:
         print("No API key configured.")
         return 2
-    report = check_folder(NexusClient(cfg.api_key), args[0], args[1])
+    try:
+        report = check_folder(NexusClient(cfg.api_key), args[0], args[1])
+    except OSError as e:  # can't list the folder or write the results
+        print(f"Check failed: {e}")
+        return 1
     groups = {"update": [], "maybe": [], "current": [], "unidentified": []}
     for p in report.packages:
         if not p.file_id:

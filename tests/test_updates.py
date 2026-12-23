@@ -30,7 +30,7 @@ def replaced(old_id, old_name, new_id, new_name):
 def check(http_server, tmp_path):
     """check(pages, archives, md5s) -> (report, server). pages: mod ID ->
     files.json content, or an HTTP status to fail with."""
-    def run(pages, archives, md5s=None, headers=None):
+    def run(pages, archives, md5s=None, headers=None, **kwargs):
         for name in archives:
             (tmp_path / name).write_bytes(name.encode())
 
@@ -48,7 +48,8 @@ def check(http_server, tmp_path):
             else:
                 reply(req, body=json.dumps(page).encode(), headers=headers)
         srv, url = http_server(handler)
-        return updates.check_folder(client_for(url), str(tmp_path), GAME), srv
+        return updates.check_folder(client_for(url), str(tmp_path), GAME,
+                                    **kwargs), srv
     return run
 
 
@@ -251,3 +252,94 @@ def test_rate_limit_stops_the_check(check):
     report, srv = check({111: 429, 222: 429}, [V1, other], headers=rate_headers("0", "0"))
     assert [n for n, _ in report.not_checked] == [V1, other]
     assert len(srv.requests) == 1
+
+
+# -- Saved mod IDs (--ids) and single archives (--only) --
+def md5_paths(srv):
+    return [r.path for r in srv.requests if "md5_search" in r.path]
+
+
+def test_saved_id_comes_before_the_name(check, tmp_path):
+    # V1's name says 111; Wrye Bash saved 222 for it
+    page = {"files": [mod_file(5, V1, "1.0")], "file_updates": []}
+    report, srv = check({222: page}, [V1], ids={V1: 222})
+    assert meta(tmp_path, V1)["mod_id"] == 222
+    assert [r.path.split("/")[5] for r in srv.requests] == ["222"]
+
+
+def test_saved_id_for_a_name_without_one(check, tmp_path):
+    name = "Some Mod.7z"
+    page = {"files": [mod_file(5, name, "1.0")], "file_updates": []}
+    report, _ = check({111: page}, [name], ids={"some mod.7z": 111})
+    assert report.no_mod_id == []
+    assert meta(tmp_path, name)["file_id"] == 5
+
+
+def test_only_checks_the_named_archives(check, tmp_path):
+    other = "Other Mod-222-1-0-1600000001.7z"
+    page = {"files": [mod_file(1, V1, "1.0")], "file_updates": []}
+    report, srv = check({111: page}, [V1, other], only=[V1])
+    assert [p.name for p in report.packages] == [V1]
+    assert set(results(tmp_path)["packages"]) == {V1}
+    assert len(srv.requests) == 1
+
+
+def test_only_keeps_what_others_had(check, tmp_path):
+    other = "Other Mod-222-1-0-1600000001.7z"
+    pages = {111: {"files": [mod_file(1, V1, "1.0")], "file_updates": []},
+             222: {"files": [mod_file(5, other, "1.0")], "file_updates": []}}
+    check(pages, [V1, other])
+    check(pages, [V1, other], only=[other])
+    assert set(results(tmp_path)["packages"]) == {V1, other}
+
+
+def test_only_finds_the_mod_id_by_md5(check, tmp_path):
+    name = "Renamed.7z"
+    md5 = hashlib.md5(name.encode()).hexdigest()
+    page = {"files": [mod_file(1, V1, "1.0")], "file_updates": []}
+    report, srv = check({111: page}, [name], {md5: [(111, 1)]}, only=[name])
+    data = meta(tmp_path, name)
+    assert (data["mod_id"], data["file_id"], data["identified_by"]) == (111, 1, "md5")
+    assert len(md5_paths(srv)) == 1  # not searched again to find the file
+
+
+def test_only_md5_of_two_mods_is_not_guessed(check, tmp_path):
+    name = "Renamed.7z"
+    md5 = hashlib.md5(name.encode()).hexdigest()
+    report, _ = check({}, [name], {md5: [(111, 1), (222, 3)]}, only=[name])
+    assert report.not_found == [name]
+    assert not (tmp_path / updates.RESULTS_NAME).exists()
+
+
+def test_only_md5_not_on_nexus(check, tmp_path):
+    report, _ = check({}, ["Renamed.7z"], only=["Renamed.7z"])
+    assert report.not_found == ["Renamed.7z"]
+
+
+def test_whole_folder_check_never_hashes_names_without_id(check, monkeypatch):
+    monkeypatch.setattr(updates, "file_md5", lambda path: pytest.fail("hashed"))
+    report, srv = check({}, ["Renamed.7z"])
+    assert report.no_mod_id == ["Renamed.7z"]
+    assert srv.requests == []
+
+
+@pytest.mark.parametrize("content, want", [
+    ('{"a.7z": 1, "b.7z": 0, "c.7z": "2", "d.7z": true, "e.7z": 3.5}', {"a.7z": 1}),
+    ('{}', {}),
+])
+def test_read_ids(tmp_path, content, want):
+    (path := tmp_path / "ids.json").write_text(content, encoding="utf-8")
+    assert updates.read_ids(str(path)) == want
+
+
+@pytest.mark.parametrize("content", ["not json", "[1, 2]"])
+def test_read_ids_refuses_a_bad_file(tmp_path, content):
+    (path := tmp_path / "ids.json").write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError):
+        updates.read_ids(str(path))
+
+
+@pytest.mark.parametrize("args", [[], ["only-one"], ["no such folder", GAME],
+                                  ["--bogus"]])
+def test_main_refuses_bad_arguments(args):
+    assert updates.main(args) == 2

@@ -2,8 +2,9 @@
 folder) and writes what it learned to one file there, wbnexus.json.
 Downloads nothing.
 
-Usage: updates.py <folder> <game domain>
+Usage: updates.py <folder> <game domain> [--ids FILE] [--only ARCHIVE]...
 """
+import argparse
 import json
 import os
 import re
@@ -140,6 +141,7 @@ class Package:
 class Report:
     packages: list[Package] = field(default_factory=list)  # checked
     no_mod_id: list[str] = field(default_factory=list)
+    not_found: list[str] = field(default_factory=list)  # MD5 lookup found no one mod
     not_checked: list[tuple[str, str]] = field(default_factory=list)  # name, why
 
 
@@ -164,6 +166,8 @@ def identify(client: NexusClient, game: str, pkg: Package, page: ModFiles,
              known: dict | None) -> None:
     """Set the package's file ID, if exactly one file fits. Never guesses.
     known is the package's entry from an earlier check."""
+    if pkg.file_id:  # already found with its mod ID (_mod_id_by_md5)
+        return
     if known and known.get("mod_id") == pkg.mod_id:
         pkg.md5 = known.get("md5", "")
         if known.get("file_id"):
@@ -178,6 +182,17 @@ def identify(client: NexusClient, game: str, pkg: Package, page: ModFiles,
            if mod_id == pkg.mod_id}
     if len(ids) == 1:
         pkg.file_id, pkg.identified_by = ids.pop(), "md5"
+
+
+def _mod_id_by_md5(client: NexusClient, game: str, pkg: Package) -> None:
+    """For an archive with no mod ID: the mod with its MD5, if only one mod
+    has it, and the file too if only one file there has it."""
+    pkg.md5 = pkg.md5 or file_md5(pkg.path)
+    found = client.md5_search(game, pkg.md5)
+    if len({mod_id for mod_id, _ in found}) == 1:
+        pkg.mod_id = found[0][0]
+        if len(file_ids := {file_id for _, file_id in found}) == 1:
+            pkg.file_id, pkg.identified_by = file_ids.pop(), "md5"
 
 
 # -- Updates --
@@ -262,13 +277,22 @@ def _check_page(client: NexusClient, game: str, packages: list[Package],
         results.put(pkg.name, _entry(pkg, page))
 
 
-def check_folder(client: NexusClient, folder: str, game: str) -> Report:
+def check_folder(client: NexusClient, folder: str, game: str,
+                 ids: dict[str, int] | None = None,
+                 only: list[str] | None = None) -> Report:
     """Check every archive directly in the folder. A page that fails does not
     stop the others; a used-up rate limit, a refused API key or a lost
-    connection does."""
+    connection does.
+
+    ids: mod IDs saved by Wrye Bash, by archive name; used before the name.
+    only: check just these archives. One of them with no mod ID is then
+    looked up by its MD5 - never in a check of the whole folder."""
     report = Report()
     pages: dict[int, list[Package]] = {}
+    lookups: list[Package] = []
     names = set()
+    saved = {_name_key(n): i for n, i in (ids or {}).items()}
+    wanted = None if only is None else {_name_key(n) for n in only}
     with os.scandir(folder) as entries:
         sizes = {e.name: e.stat().st_size for e in entries if e.is_file()
                  and e.name.lower().endswith(ARCHIVE_EXTS)}
@@ -276,26 +300,45 @@ def check_folder(client: NexusClient, folder: str, game: str) -> Report:
     for name in sorted(sizes, key=str.lower):
         path = os.path.join(folder, name)
         names |= {_name_key(name), _name_key(strip_copy_suffix(name))}
-        if mod_id := mod_id_from_name(name):
+        if wanted is not None and _name_key(name) not in wanted:
+            continue
+        if mod_id := saved.get(_name_key(name)) or mod_id_from_name(name):
             pages.setdefault(mod_id, []).append(Package(path, mod_id))
+        elif wanted is not None:
+            known = results.packages.get(name) or {}
+            lookups.append(Package(path, 0, md5=known.get("md5", "")))
         else:
             report.no_mod_id.append(name)
     stopped = ""
+
+    def attempt(work) -> str:
+        """Run work; return why it failed, or "". Some failures stop the
+        whole check."""
+        nonlocal stopped
+        if stopped:
+            return stopped
+        try:
+            work()
+        except (RateLimitedError, requests.ConnectionError) as e:
+            stopped = str(e)
+            return stopped
+        except NexusAPIError as e:
+            if e.status == 401:
+                stopped = str(e)
+            return str(e)
+        except (requests.RequestException, OSError) as e:
+            return str(e)
+        return ""
     try:
+        for pkg in lookups:
+            if why := attempt(lambda: _mod_id_by_md5(client, game, pkg)):
+                report.not_checked.append((pkg.name, why))
+            elif pkg.mod_id:
+                pages.setdefault(pkg.mod_id, []).append(pkg)
+            else:
+                report.not_found.append(pkg.name)
         for packages in pages.values():
-            why = stopped
-            if not stopped:
-                try:
-                    _check_page(client, game, packages, names, results)
-                except (RateLimitedError, requests.ConnectionError) as e:
-                    why = stopped = str(e)
-                except NexusAPIError as e:
-                    why = str(e)
-                    if e.status == 401:
-                        stopped = why
-                except (requests.RequestException, OSError) as e:
-                    why = str(e)
-            if why:
+            if why := attempt(lambda: _check_page(client, game, packages, names, results)):
                 report.not_checked += [(p.name, why) for p in packages]
             else:
                 report.packages += packages
@@ -305,20 +348,52 @@ def check_folder(client: NexusClient, folder: str, game: str) -> Report:
     return report
 
 
+def read_ids(path: str) -> dict[str, int]:
+    """The --ids file: a JSON object of archive name -> mod ID. Entries that
+    are not a positive whole number are left out. Raises OSError or
+    ValueError if the file can't be read."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return {n: i for n, i in data.items()
+            if isinstance(i, int) and not isinstance(i, bool) and i > 0}
+
+
 # -- Command line --
 def main(args: list[str]) -> int:
     """Returns 0 if everything was checked, 1 if not, 2 if it can't start."""
     if sys.stdout is not None:  # None in the windowed executable
         sys.stdout.reconfigure(errors="replace")
-    if len(args) != 2 or not os.path.isdir(args[0]):
-        print("Usage: --check-updates <folder> <game domain>")
+    parser = argparse.ArgumentParser(
+        prog="--check-updates", description="Check a folder's archives for "
+        "newer files on Nexus and write what is found to wbnexus.json there.")
+    parser.add_argument("folder")
+    parser.add_argument("game", help="Nexus game domain, e.g. skyrimspecialedition")
+    parser.add_argument("--ids", metavar="FILE",
+                        help="JSON file: archive name -> mod ID, used before the name")
+    parser.add_argument("--only", action="append", metavar="ARCHIVE",
+                        help="check only this archive (may be repeated); "
+                             "one with no mod ID is looked up by its MD5")
+    try:
+        opts = parser.parse_args(args)
+    except SystemExit:
+        return 2
+    if not os.path.isdir(opts.folder):
+        print(f"Not a folder: {opts.folder}")
+        return 2
+    try:
+        ids = read_ids(opts.ids) if opts.ids else None
+    except (OSError, ValueError) as e:
+        print(f"Can't read the mod IDs file: {e}")
         return 2
     cfg = Config.load()
     if not cfg.api_key:
         print("No API key configured.")
         return 2
     try:
-        report = check_folder(NexusClient(cfg.api_key), args[0], args[1])
+        report = check_folder(NexusClient(cfg.api_key), opts.folder, opts.game,
+                              ids=ids, only=opts.only)
     except OSError as e:  # can't list the folder or write the results
         print(f"Check failed: {e}")
         return 1
@@ -338,6 +413,7 @@ def main(args: list[str]) -> int:
             ("No newer file", groups["current"]),
             ("Not identified", groups["unidentified"]),
             ("No mod ID in the name", report.no_mod_id),
+            ("Not found on Nexus by MD5", report.not_found),
             ("Not checked", [f"{n}: {why}" for n, why in report.not_checked])):
         print(f"{title}: {len(lines)}")
         for line in lines:

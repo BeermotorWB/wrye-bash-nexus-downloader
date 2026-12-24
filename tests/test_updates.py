@@ -316,6 +316,25 @@ def test_only_md5_not_on_nexus(check, tmp_path):
     assert report.not_found == ["Renamed.7z"]
 
 
+def test_progress_tells_each_page(check):
+    other = "Other Mod-222-1-0-1600000001.7z"
+    pages = {111: {"files": [mod_file(1, V1, "1.0")], "file_updates": []},
+             222: {"files": [mod_file(5, other, "1.0")], "file_updates": []}}
+    told = []
+    check(pages, [V1, other], progress=lambda *a: told.append(a))
+    assert told == [(1, 2, V1), (2, 2, other)]
+
+
+def test_progress_counts_md5_lookups(check):
+    name = "Renamed.7z"
+    md5 = hashlib.md5(name.encode()).hexdigest()
+    page = {"files": [mod_file(1, V1, "1.0")], "file_updates": []}
+    told = []
+    check({111: page}, [name], {md5: [(111, 1)]}, only=[name],
+          progress=lambda *a: told.append(a))
+    assert told == [(1, 1, name), (2, 2, name)]
+
+
 def test_whole_folder_check_never_hashes_names_without_id(check, monkeypatch):
     monkeypatch.setattr(updates, "file_md5", lambda path: pytest.fail("hashed"))
     report, srv = check({}, ["Renamed.7z"])

@@ -21,6 +21,8 @@ from nexus_client import ModFile, ModFiles, NexusAPIError, NexusClient, RateLimi
 
 FORMAT = 1
 RESULTS_NAME = "wbnexus.json"
+# Starts the lines that tell which step of a check is running
+PROGRESS = "@progress"
 SAVE_EVERY = 30  # seconds, so that a check that gets killed keeps most results
 
 # The archive types Wrye Bash reads (bash/archives.py readExts)
@@ -279,14 +281,17 @@ def _check_page(client: NexusClient, game: str, packages: list[Package],
 
 def check_folder(client: NexusClient, folder: str, game: str,
                  ids: dict[str, int] | None = None,
-                 only: list[str] | None = None) -> Report:
+                 only: list[str] | None = None,
+                 progress=None) -> Report:
     """Check every archive directly in the folder. A page that fails does not
     stop the others; a used-up rate limit, a refused API key or a lost
     connection does.
 
     ids: mod IDs saved by Wrye Bash, by archive name; used before the name.
     only: check just these archives. One of them with no mod ID is then
-    looked up by its MD5 - never in a check of the whole folder."""
+    looked up by its MD5 - never in a check of the whole folder.
+    progress: called as progress(done, total, name) before each step: an
+    MD5 lookup or a mod page, named by its first archive."""
     report = Report()
     pages: dict[int, list[Package]] = {}
     lookups: list[Package] = []
@@ -329,15 +334,26 @@ def check_folder(client: NexusClient, folder: str, game: str,
         except (requests.RequestException, OSError) as e:
             return str(e)
         return ""
+    step, steps = 0, len(lookups) + len(pages)
+
+    def tell(name: str) -> None:
+        nonlocal step
+        step += 1
+        if progress:
+            progress(step, steps, name)
     try:
         for pkg in lookups:
+            tell(pkg.name)
             if why := attempt(lambda: _mod_id_by_md5(client, game, pkg)):
                 report.not_checked.append((pkg.name, why))
             elif pkg.mod_id:
+                if pkg.mod_id not in pages:
+                    steps += 1
                 pages.setdefault(pkg.mod_id, []).append(pkg)
             else:
                 report.not_found.append(pkg.name)
         for packages in pages.values():
+            tell(packages[0].name)
             if why := attempt(lambda: _check_page(client, game, packages, names, results)):
                 report.not_checked += [(p.name, why) for p in packages]
             else:
@@ -391,9 +407,12 @@ def main(args: list[str]) -> int:
     if not cfg.api_key:
         print("No API key configured.")
         return 2
+    def progress(done: int, total: int, name: str) -> None:
+        # One line per step, at once: Wrye Bash shows it while it waits
+        print(f"{PROGRESS} {done}/{total} {name}", flush=True)
     try:
         report = check_folder(NexusClient(cfg.api_key), opts.folder, opts.game,
-                              ids=ids, only=opts.only)
+                              ids=ids, only=opts.only, progress=progress)
     except OSError as e:  # can't list the folder or write the results
         print(f"Check failed: {e}")
         return 1

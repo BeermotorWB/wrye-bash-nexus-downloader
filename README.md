@@ -66,7 +66,7 @@ The tests use a local HTTP server and never contact Nexus. The release workflow 
 "Wrye Bash Nexus Downloader.exe" "modl://skyrimspecialedition/?url=https://..."
 ```
 
-When launched without arguments, the app opens the main GUI window. It runs as a single instance — subsequent launches with an NXM link forward the link to the running instance via IPC.
+When launched without arguments, the app opens the main GUI window. It runs as a single instance — subsequent launches with an NXM link forward the link to the running instance through a named pipe. The pipe refuses connections from other computers and takes only one `nxm://` or `modl://` link at a time; the app opens no network port.
 
 ## Config
 

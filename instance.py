@@ -1,6 +1,11 @@
-"""Single-instance gate using Windows mutex + TCP IPC."""
+"""Single-instance gate: a Windows mutex picks the running copy, and a named
+pipe carries a browser link from a later copy to it.
+
+Nothing listens on a network port. The pipe refuses clients on other
+computers, and with Windows's default pipe security only this account,
+administrators and SYSTEM may write to it. It takes one nxm:// or modl://
+link per connection and nothing else."""
 import ctypes
-import socket
 import threading
 from ctypes import wintypes
 
@@ -9,11 +14,56 @@ from focus import allow_foreground
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 MUTEX_NAME = "WryeBashNXMDownloader_SingleInstance"
-IPC_PORT = 29717
+# The session number is added: the mutex is per Windows session too
+PIPE_BASE = r"\\.\pipe\WryeBashNXMDownloader"
+LINK_SCHEMES = ("nxm://", "modl://")
+# Longest link taken; Nexus's links are a few hundred bytes
+MAX_LINK = 16 * 1024
+# How long a later copy waits for a busy pipe, in milliseconds
+SEND_WAIT_MS = 2000
+
 ERROR_ALREADY_EXISTS = 183
+ERROR_PIPE_BUSY = 231
+ERROR_NO_DATA = 232
+ERROR_PIPE_CONNECTED = 535
+PIPE_ACCESS_INBOUND = 0x00000001
+FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
+PIPE_TYPE_BYTE = PIPE_READMODE_BYTE = PIPE_WAIT = 0
+PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
+PIPE_UNLIMITED_INSTANCES = 255
+GENERIC_WRITE = 0x40000000
+OPEN_EXISTING = 3
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+
+def _fn(name, restype, *argtypes):
+    func = getattr(kernel32, name)
+    func.restype, func.argtypes = restype, list(argtypes)
+    return func
+
+
+_DWORD_P = ctypes.POINTER(wintypes.DWORD)
+_CreateNamedPipeW = _fn("CreateNamedPipeW", wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD,
+                        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                        wintypes.DWORD, wintypes.LPVOID)
+_ConnectNamedPipe = _fn("ConnectNamedPipe", wintypes.BOOL, wintypes.HANDLE, wintypes.LPVOID)
+_DisconnectNamedPipe = _fn("DisconnectNamedPipe", wintypes.BOOL, wintypes.HANDLE)
+_CreateFileW = _fn("CreateFileW", wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD,
+                   wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                   wintypes.HANDLE)
+_ReadFile = _fn("ReadFile", wintypes.BOOL, wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                _DWORD_P, wintypes.LPVOID)
+_WriteFile = _fn("WriteFile", wintypes.BOOL, wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+                 _DWORD_P, wintypes.LPVOID)
+_WaitNamedPipeW = _fn("WaitNamedPipeW", wintypes.BOOL, wintypes.LPCWSTR, wintypes.DWORD)
+_CloseHandle = _fn("CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+_GetCurrentProcessId = _fn("GetCurrentProcessId", wintypes.DWORD)
+_ProcessIdToSessionId = _fn("ProcessIdToSessionId", wintypes.BOOL, wintypes.DWORD, _DWORD_P)
 
 _mutex_handle = None
-_listener: socket.socket | None = None
+_pipe_name = ""
+_running = False
+_accept_thread: threading.Thread | None = None
 _on_receive = None
 _lock = threading.Lock()
 
@@ -38,70 +88,131 @@ def try_be_primary() -> bool:
     return True
 
 
+def pipe_name() -> str:
+    """The pipe of this Windows session."""
+    session = wintypes.DWORD()
+    if not _ProcessIdToSessionId(_GetCurrentProcessId(), ctypes.byref(session)):
+        return PIPE_BASE
+    return f"{PIPE_BASE}-{session.value}"
+
+
+def parse_link(data: bytes) -> str:
+    """The link a later copy sent, or '' unless data is one nxm:// or
+    modl:// line of at most MAX_LINK bytes."""
+    if len(data) > MAX_LINK:
+        return ""
+    lines = data.decode("utf-8", errors="replace").strip().splitlines()
+    if len(lines) != 1:
+        return ""
+    link = lines[0].strip()
+    return link if link.lower().startswith(LINK_SCHEMES) else ""
+
+
+def _open_client(name: str):
+    """A write handle to the pipe, or None if there is none to talk to."""
+    for _ in range(3):
+        handle = _CreateFileW(name, GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+        if handle != INVALID_HANDLE_VALUE:
+            return handle
+        if ctypes.get_last_error() != ERROR_PIPE_BUSY or not _WaitNamedPipeW(name, SEND_WAIT_MS):
+            return None
+    return None
+
+
 def send_to_primary(url: str) -> bool:
     """Send a URL to the running primary instance. Returns True on success."""
     allow_foreground()
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.connect(("127.0.0.1", IPC_PORT))
-        sock.sendall((url + "\n").encode("utf-8"))
-        sock.close()
-        return True
-    except OSError:
+    handle = _open_client(pipe_name())
+    if handle is None:
         return False
+    data = (url + "\n").encode("utf-8")
+    written = wintypes.DWORD()
+    try:
+        return bool(_WriteFile(handle, data, len(data), ctypes.byref(written), None)) and (
+            written.value == len(data))
+    finally:
+        _CloseHandle(handle)
 
 
 def release_primary():
-    """Release mutex and stop listener."""
-    global _mutex_handle, _listener
-    if _listener:
-        try:
-            _listener.close()
-        except OSError:
-            pass
-        _listener = None
+    """Release mutex and stop listener. Harmless to call again."""
+    global _mutex_handle, _running
+    if _running:
+        _running = False
+        # Wake the waiting listener so it sees it is to stop
+        handle = _open_client(_pipe_name)
+        if handle is not None:
+            _CloseHandle(handle)
     if _mutex_handle:
         kernel32.CloseHandle(_mutex_handle)
         _mutex_handle = None
 
 
+def _new_pipe(first: bool):
+    """A new instance of the pipe. first: fail if the name is already taken,
+    so no other program can be listening on it."""
+    open_mode = PIPE_ACCESS_INBOUND | (FILE_FLAG_FIRST_PIPE_INSTANCE if first else 0)
+    pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS
+    handle = _CreateNamedPipeW(_pipe_name, open_mode, pipe_mode, PIPE_UNLIMITED_INSTANCES,
+                               0, MAX_LINK, 0, None)
+    if handle == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
 def _start_listener():
-    global _listener
+    global _pipe_name, _running, _accept_thread
+    _pipe_name = pipe_name()
     try:
-        _listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        _listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        _listener.bind(("127.0.0.1", IPC_PORT))
-        _listener.listen(5)
-        threading.Thread(target=_accept_loop, daemon=True).start()
+        pipe = _new_pipe(first=True)
     except OSError:
-        _listener = None
+        return  # another program holds the name: take no links through it
+    _running = True
+    _accept_thread = threading.Thread(target=_accept_loop, args=(pipe,), daemon=True)
+    _accept_thread.start()
 
 
-def _accept_loop():
-    while _listener:
+def _accept_loop(pipe):
+    while True:
+        if not _ConnectNamedPipe(pipe, None) and ctypes.get_last_error() not in (
+                ERROR_PIPE_CONNECTED, ERROR_NO_DATA):
+            _CloseHandle(pipe)
+            return
+        if not _running:
+            _CloseHandle(pipe)
+            return
+        # Make the next instance while this one is still open, so the name
+        # is never free for another program to take
         try:
-            conn, _ = _listener.accept()
-            threading.Thread(target=_handle_conn, args=(conn,), daemon=True).start()
+            next_pipe = _new_pipe(first=False)
         except OSError:
-            break
+            next_pipe = None
+        threading.Thread(target=_serve, args=(pipe,), daemon=True).start()
+        if next_pipe is None:
+            return
+        pipe = next_pipe
 
 
-def _handle_conn(conn: socket.socket):
+def _serve(pipe):
     try:
-        data = b""
-        while True:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        for line in data.decode("utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if line:
-                with _lock:
-                    handler = _on_receive
-                if handler:
-                    handler(line)
-    except OSError:
-        pass
+        link = parse_link(_read_all(pipe))
     finally:
-        conn.close()
+        _DisconnectNamedPipe(pipe)
+        _CloseHandle(pipe)
+    if link:
+        with _lock:
+            handler = _on_receive
+        if handler:
+            handler(link)
+
+
+def _read_all(pipe) -> bytes:
+    """What the client wrote before closing, stopping past MAX_LINK."""
+    data = b""
+    buf = ctypes.create_string_buffer(4096)
+    got = wintypes.DWORD()
+    while len(data) <= MAX_LINK:
+        if not _ReadFile(pipe, buf, len(buf), ctypes.byref(got), None) or not got.value:
+            break  # the client closed the pipe
+        data += buf.raw[:got.value]
+    return data

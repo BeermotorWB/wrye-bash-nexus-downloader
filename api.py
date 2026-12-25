@@ -16,6 +16,7 @@ from download_manager import FINISHED, DownloadManager, State, file_md5, safe_fi
 from modl_parser import parse_modl
 from nexus_client import NexusAPIError, NexusClient, RateLimitedError, RevisionModFile
 from nxm_parser import is_collection_url, parse_collection, parse_nxm
+from update_downloads import Choice
 from focus import bring_to_front
 import registry
 
@@ -115,6 +116,9 @@ class Api:
         # checks a download for Wrye Bash against the list and adds it, so
         # that two requests never write the same file
         self._upd_lock = threading.Lock()
+        # one choice pop-up at a time; its answer, by the pop-up's ID
+        self._choice_lock = threading.Lock()
+        self._answers: dict[str, list] = {}  # id -> [Event, answer]
 
     @property
     def _window(self):
@@ -141,6 +145,14 @@ class Api:
 
     def clear_completed(self):
         self._dl_mgr.clear_completed()
+
+    def answer_choice(self, id: str, answer):
+        """The user's answer to a choice pop-up: a file ID, "all" or "skip"."""
+        with self._lock:
+            waiting = self._answers.get(id)
+        if waiting is not None:
+            waiting[1] = answer
+            waiting[0].set()
 
     def cancel_all_queued(self) -> int:
         """Cancel every download still waiting to start, plus every collection
@@ -359,7 +371,8 @@ class Api:
     def _update_downloads(self, req):
         """Queue each file of the request, two API requests each: its details
         (for its name and size) and its download link, which Nexus gives
-        without the website's key only to Premium accounts."""
+        without the website's key only to Premium accounts. For a Choice,
+        the user picks first (_choose)."""
         client = NexusClient(self.cfg.api_key)
         stop_waiting = self._show_waiting(f"{len(req.files)} updates for Wrye Bash")
         try:
@@ -374,28 +387,67 @@ class Api:
             self._emit_error(UPDATES_NEED_PREMIUM)
             return
         self._set_parallel_limit(premium)
-        for mod_id, file_id in req.files:
-            label = f"{req.game} mod {mod_id}, file {file_id}"
-            stop_waiting = self._show_waiting(label)
+        for want in req.files:
+            if isinstance(want, Choice):
+                files = [(want.mod_id, f) for f in self._choose(want)]
+            else:
+                files = [want]
+            for mod_id, file_id in files:
+                if not self._queue_update(client, req, mod_id, file_id):
+                    return
+
+    def _queue_update(self, client: NexusClient, req, mod_id: int, file_id: int) -> bool:
+        """Queue one file of a request; False if the rest must not be tried."""
+        with self._choice_lock:
+            pass  # nothing is asked of Nexus while a choice pop-up is up
+        label = f"{req.game} mod {mod_id}, file {file_id}"
+        stop_waiting = self._show_waiting(label)
+        try:
+            info = client.file_details(req.game, mod_id, file_id)
+            links = client.generate_download_link(req.game, mod_id, file_id)
+        except RateLimitedError as e:
+            stop_waiting()
+            self._emit_error(f"Stopped downloading updates: {e}")
+            return False
+        except Exception as e:
+            if not stop_waiting():
+                self._emit_error(f"Could not download {label}: {e}")
+            return True
+        if stop_waiting():
+            return True  # the user cancelled its row
+        name = safe_filename(info.file_name)
+        if not links or not name:
+            self._emit_error(f"Nexus gave no download link for {label}.")
+            return True
+        self._add_update(f"upd-{req.game}-{file_id}", links[0].uri, req.folder,
+                         name, info.size_in_bytes or 0)
+        return True
+
+    def _choose(self, choice: Choice) -> list[int]:
+        """Ask which of a package's updates to download, in a pop-up over the
+        window, which comes to the front. The queue stops until the user
+        answers: nothing downloads and nothing is asked of Nexus. Returns
+        the file IDs picked: one, all of them, or none for Skip."""
+        with self._choice_lock:
+            self._show_and_focus()
+            id = self._new_id("choice-")
+            waiting = [threading.Event(), "skip"]
+            with self._lock:
+                self._answers[id] = waiting
+            self._dl_mgr.hold()
             try:
-                info = client.file_details(req.game, mod_id, file_id)
-                links = client.generate_download_link(req.game, mod_id, file_id)
-            except RateLimitedError as e:
-                stop_waiting()
-                self._emit_error(f"Stopped downloading updates: {e}")
-                return
-            except Exception as e:
-                if not stop_waiting():
-                    self._emit_error(f"Could not download {label}: {e}")
-                continue
-            if stop_waiting():
-                continue  # the user cancelled its row
-            name = safe_filename(info.file_name)
-            if not links or not name:
-                self._emit_error(f"Nexus gave no download link for {label}.")
-                continue
-            self._add_update(f"upd-{req.game}-{file_id}", links[0].uri, req.folder,
-                             name, info.size_in_bytes or 0)
+                if self._show_choice(id, choice):
+                    waiting[0].wait()
+            finally:
+                with self._lock:
+                    self._answers.pop(id, None)
+                self._dl_mgr.release()
+        answer = waiting[1]
+        if answer == "all":
+            return list(choice.file_ids())
+        if answer in choice.file_ids() and not isinstance(answer, bool):
+            return [answer]
+        return []
 
     def _add_update(self, id: str, url: str, folder: str, name: str, size: int):
         """Queue a download into folder, unless the file is there already
@@ -618,6 +670,17 @@ class Api:
         if w:
             rows = json.dumps(self.get_downloads())
             w.evaluate_js(f"window.onDownloadsUpdated && window.onDownloadsUpdated({rows})")
+
+    def _show_choice(self, id: str, choice: Choice) -> bool:
+        """Open the choice pop-up; False if there is no window to show it."""
+        w = self._window
+        if not w:
+            return False
+        ask = json.dumps({"id": id, "package": choice.package, "options": [
+            {"file_id": o.file_id, "file_name": o.file_name, "version": o.version}
+            for o in choice.options]})
+        w.evaluate_js(f"window.onChooseUpdate && window.onChooseUpdate({ask})")
+        return True
 
     def _emit_error(self, msg: str):
         w = self._window

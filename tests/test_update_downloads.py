@@ -10,7 +10,7 @@ from api import UPDATES_NEED_PREMIUM, Api
 from config import Config
 from download_manager import State
 from nexus_client import NexusAPIError, RateLimitedError
-from update_downloads import DownloadRequest, parse_download_request
+from update_downloads import Choice, DownloadRequest, Option, parse_download_request
 
 
 def _request(folder="C:/Bash Installers", game="examplegame", files=None):
@@ -24,6 +24,31 @@ def test_parse_request():
         {"mod_id": 1, "file_id": 2}]).encode())
     assert req == DownloadRequest("C:/Bash Installers", "examplegame", ((1, 2), (3, 4)))
     assert parse_download_request(req.line()) == req
+
+
+def _choice(package="Example Mod-7-1-0.7z", ids=(21, 22)):
+    return {"mod_id": 7, "package": package, "choices": [
+        {"file_id": i, "file_name": f"Example Mod {i}.7z", "version": "2.0"} for i in ids]}
+
+
+def test_parse_request_with_a_choice():
+    req = parse_download_request(_request(files=[
+        {"mod_id": 1, "file_id": 2}, _choice(), _choice(package="same files again")]))
+    assert req.files == ((1, 2), Choice(7, "Example Mod-7-1-0.7z", (
+        Option(21, "Example Mod 21.7z", "2.0"), Option(22, "Example Mod 22.7z", "2.0"))))
+    assert parse_download_request(req.line()) == req
+
+
+@pytest.mark.parametrize("data", [
+    _request(files=[_choice(ids=(21,))]), _request(files=[_choice(ids=(21, 21))]),
+    _request(files=[_choice(ids=range(1, 52))]), _request(files=[_choice(package="")]),
+    _request(files=[_choice(package="x" * 1025)]),
+    _request(files=[{**_choice(), "choices": [{"file_id": 21}, {"file_id": 22}]}]),
+    _request(files=[{**_choice(), "mod_id": 0}]),
+])
+def test_bad_choices(data):
+    with pytest.raises(ValueError):
+        parse_download_request(data)
 
 
 @pytest.mark.parametrize("data", [
@@ -155,3 +180,49 @@ def test_request_without_api_key(window):
     window.api.cfg.api_key = ""
     window.api.handle_update_request(_req(window.folder, 11))
     assert window.errors == ["No Nexus API key is set. Open Settings to add one."]
+
+
+@pytest.fixture
+def popup(window, monkeypatch):
+    """The choice pop-up: answers with window.answer, checks the queue is
+    held while it is up."""
+    window.asked, window.answer = [], "skip"
+    holds = []
+    monkeypatch.setattr(window.api._dl_mgr, "hold", lambda: holds.append("hold"))
+    monkeypatch.setattr(window.api._dl_mgr, "release", lambda: holds.append("release"))
+
+    def show(id, choice):
+        window.asked.append((choice.package, choice.file_ids(), list(holds)))
+        window.api.answer_choice(id, window.answer)
+        return True
+    monkeypatch.setattr(window.api, "_show_choice", show)
+    window.holds = holds
+    return window
+
+
+def _choice_req(folder):
+    return DownloadRequest(folder, "examplegame", (
+        (7, 11), Choice(7, "Old.7z", (Option(21, "A.7z", "2"), Option(22, "B.7z", "2"))),
+        (7, 12)))
+
+
+@pytest.mark.parametrize("answer, want", [
+    (22, [11, 22, 12]), ("all", [11, 21, 22, 12]), ("skip", [11, 12]),
+    (99, [11, 12]), (True, [11, 12]),  # not one of its files: Skip
+])
+def test_choice(popup, answer, want):
+    popup.answer = answer
+    popup.api._update_downloads(_choice_req(popup.folder))
+    assert [int(a[0].rsplit("-", 1)[1]) for a in popup.added] == want
+    # asked in its turn, with the queue held; released after
+    assert popup.asked == [("Old.7z", (21, 22), ["hold"])]
+    assert popup.holds == ["hold", "release"]
+    assert popup.shown and popup.errors == []
+    # nothing of the choice was asked of Nexus before the user picked
+    assert [f for _g, _m, f in FakeClient.asked] == want
+
+
+def test_choice_without_a_window_is_skipped(window):
+    window.api._update_downloads(_choice_req(window.folder))
+    assert [a[0] for a in window.added] == ["upd-examplegame-11", "upd-examplegame-12"]
+    assert window.api._answers == {}

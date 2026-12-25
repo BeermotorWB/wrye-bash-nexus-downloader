@@ -173,3 +173,54 @@ def test_delete_cancelled_queued_keeps_files(http_server, tmp_path):
     assert existing.read_bytes() == b"user's file"
     release.set()
     wait_finished(running)
+
+
+def test_hold_stops_the_queue(http_server, tmp_path):
+    """While held, running downloads pause and queued ones wait; after the
+    last release both go on."""
+    srv, url, release = blocking_server(http_server)
+    m = DownloadManager(None)
+    running = m.add("run", url + "/hold", str(tmp_path), "run.7z", 0)
+    queued = m.add("next", url + "/next", str(tmp_path), "next.7z", 0)
+    time.sleep(0.2)
+    m.hold()
+    m.hold()
+    assert (running.state, queued.state) == (State.PAUSED, State.QUEUED)
+    release.set()  # its bytes come, but it stays paused
+    time.sleep(0.3)
+    m.release()
+    assert (running.state, queued.state) == (State.PAUSED, State.QUEUED)
+    m.release()
+    assert wait_finished(running).state == State.DONE
+    assert wait_finished(queued).state == State.DONE
+    assert (tmp_path / "run.7z").read_bytes() == CONTENT
+
+
+def test_hold_leaves_user_pauses_alone(http_server, tmp_path):
+    srv, url, release = blocking_server(http_server)
+    m = DownloadManager(None)
+    m.set_max_parallel(2)
+    mine = m.add("mine", url + "/hold", str(tmp_path), "mine.7z", 0)
+    other = m.add("other", url + "/hold", str(tmp_path), "other.7z", 0)
+    time.sleep(0.2)
+    m.pause("mine")
+    m.hold()
+    m.release()
+    assert (mine.state, other.state) == (State.PAUSED, State.DOWNLOADING)
+    m.release()  # one too many: harmless
+    release.set()
+    assert wait_finished(other).state == State.DONE
+    assert mine.state == State.PAUSED
+    m.cancel("mine")
+
+
+def test_nothing_starts_while_held(http_server, tmp_path):
+    srv, url, release = blocking_server(http_server)
+    release.set()
+    m = DownloadManager(None)
+    m.hold()
+    item = m.add("a", url + "/a", str(tmp_path), "a.7z", 0)
+    time.sleep(0.2)
+    assert item.state == State.QUEUED and not srv.requests
+    m.release()
+    assert wait_finished(item).state == State.DONE

@@ -65,6 +65,35 @@ window.onRemove = (id) => api().remove(id);
 window.onDownloadsUpdated = renderDownloads;
 window.onError = (msg) => alert(msg);
 
+// -- Choice pop-up: a package with more than one update. The queue is
+// stopped until it is answered; closing it (Escape) is Skip. --
+const choiceOverlay = document.getElementById('choice-overlay');
+let choiceId = null;
+function answerChoice(answer) {
+    if (choiceId === null) return;
+    const id = choiceId;
+    choiceId = null;
+    choiceOverlay.classList.add('hidden');
+    api().answer_choice(id, answer);
+}
+window.onChooseUpdate = (ask) => {
+    choiceId = ask.id;
+    document.getElementById('choice-text').textContent =
+        `${ask.package} has more than one update on Nexus. Which do you want to download?`;
+    document.getElementById('choice-options').replaceChildren(...ask.options.map(o => {
+        const b = document.createElement('button');
+        b.textContent = o.version ? `${o.file_name} (version ${o.version})` : o.file_name;
+        b.addEventListener('click', () => answerChoice(o.file_id));
+        return b;
+    }));
+    choiceOverlay.classList.remove('hidden');
+};
+document.getElementById('btn-choice-all').addEventListener('click', () => answerChoice('all'));
+document.getElementById('btn-choice-skip').addEventListener('click', () => answerChoice('skip'));
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && choiceId !== null) answerChoice('skip');
+});
+
 // -- Context Menu --
 let ctxMenu = null;
 function hideContextMenu() { if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; } }

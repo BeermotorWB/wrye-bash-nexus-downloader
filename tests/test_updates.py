@@ -91,7 +91,7 @@ def test_chain_loop_ends(check):
     page = {"files": [mod_file(1, V1, "1.0"), mod_file(2, V2, "2.0")],
             "file_updates": [replaced(1, V1, 2, V2), replaced(2, V2, 1, V1)]}
     report, _ = check({111: page}, [V1])
-    assert report.packages[0].update.file_id == 2
+    assert [f.file_id for f in report.packages[0].updates] == [2]
 
 
 def test_withdrawn_update_is_skipped(check):
@@ -99,13 +99,13 @@ def test_withdrawn_update_is_skipped(check):
     page = {"files": [mod_file(1, V1, "1.0"), mod_file(2, V2, "2.0", 7)],
             "file_updates": [replaced(1, V1, 2, V2)]}
     report, _ = check({111: page}, [V1])
-    assert report.packages[0].update is None and not report.packages[0].maybe
+    assert not report.packages[0].updates and not report.packages[0].maybe
 
 
 def test_file_only_in_update_history(check):
     page = {"files": [mod_file(2, V2, "2.0")], "file_updates": [replaced(1, V1, 2, V2)]}
     report, _ = check({111: page}, [V1])
-    assert (report.packages[0].file_id, report.packages[0].update.file_id) == (1, 2)
+    assert (report.packages[0].file_id, report.packages[0].updates[0].file_id) == (1, 2)
 
 
 def test_update_already_in_folder(check, tmp_path):
@@ -114,6 +114,72 @@ def test_update_already_in_folder(check, tmp_path):
     _, srv = check({111: page}, [V1, V2])
     assert "update" not in meta(tmp_path, V1) and "maybe" not in meta(tmp_path, V1)
     assert len(srv.requests) == 1  # one call per mod page
+
+
+V3B = "Example Mod 111 3.0 Variant 2026-08-27T16-53Z abc124.7z"
+
+
+def test_file_replaced_by_two_lists_both(check, tmp_path):
+    """The author marked one file as replaced by two: the user picks."""
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(2, V2, "2.0", 4),
+                      mod_file(3, V3, "3.0"), mod_file(4, V3B, "3.0")],
+            "file_updates": [replaced(1, V1, 2, V2), replaced(2, V2, 3, V3),
+                             replaced(2, V2, 4, V3B)]}
+    check({111: page}, [V1])
+    data = meta(tmp_path, V1)
+    assert "update" not in data and "maybe" not in data
+    assert data["choices"] == [{"file_id": 3, "file_name": V3, "version": "3.0"},
+                               {"file_id": 4, "file_name": V3B, "version": "3.0"}]
+
+
+def test_two_ways_to_one_file_is_one_update(check, tmp_path):
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(2, V2, "2.0", 4),
+                      mod_file(3, V3, "3.0")],
+            "file_updates": [replaced(1, V1, 2, V2), replaced(2, V2, 3, V3),
+                             replaced(1, V1, 3, V3)]}
+    check({111: page}, [V1])
+    assert meta(tmp_path, V1)["update"]["file_id"] == 3
+
+
+def test_withdrawn_choice_is_left_out(check, tmp_path):
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(3, V3, "3.0"),
+                      mod_file(4, V3B, "3.0", 6)],
+            "file_updates": [replaced(1, V1, 3, V3), replaced(1, V1, 4, V3B)]}
+    check({111: page}, [V1])
+    assert meta(tmp_path, V1)["update"]["file_id"] == 3
+
+
+def test_old_file_on_one_way_is_not_a_choice(check, tmp_path):
+    """One way ends at a file moved to old versions; the other at a current
+    file. Only the current one is an update."""
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(2, V2, "2.0", 4),
+                      mod_file(3, V3, "3.0")],
+            "file_updates": [replaced(1, V1, 2, V2), replaced(1, V1, 3, V3)]}
+    check({111: page}, [V1])
+    assert meta(tmp_path, V1)["update"]["file_id"] == 3
+
+
+def test_choice_already_in_folder(check, tmp_path):
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(3, V3, "3.0"),
+                      mod_file(4, V3B, "3.0")],
+            "file_updates": [replaced(1, V1, 3, V3), replaced(1, V1, 4, V3B)]}
+    check({111: page}, [V1, V3B])
+    assert not {"update", "choices", "maybe"} & set(meta(tmp_path, V1))
+
+
+def test_two_lines_that_replace_each_other(check, tmp_path):
+    """Each new pair of files marked as replacing both of the last pair, 30
+    times over: two choices, found without trying every way through."""
+    files, updates = [mod_file(1, V1, "1.0", 4)], []
+    prev = [1]
+    for n in range(1, 31):
+        pair = [n * 10, n * 10 + 1]
+        files += [mod_file(i, f"Example Mod {i}.7z", str(n), 1 if n == 30 else 4)
+                  for i in pair]
+        updates += [replaced(o, "old", i, f"Example Mod {i}.7z") for o in prev for i in pair]
+        prev = pair
+    check({111: {"files": files, "file_updates": updates}}, [V1])
+    assert [c["file_id"] for c in meta(tmp_path, V1)["choices"]] == [300, 301]
 
 
 @pytest.mark.parametrize("own_category, new, want", [
@@ -126,7 +192,7 @@ def test_update_already_in_folder(check, tmp_path):
 def test_question_mark(check, own_category, new, want):
     page = {"files": [mod_file(1, V1, "1.0", own_category), new], "file_updates": []}
     report, _ = check({111: page}, [V1])
-    assert report.packages[0].update is None
+    assert not report.packages[0].updates
     assert [f.file_id for f in report.packages[0].maybe] == want
 
 
@@ -148,7 +214,7 @@ def test_identified_by_name_ending(check, name):
 def test_name_ending_in_update_history(check):
     page = {"files": [mod_file(2, V2, "2.0")], "file_updates": [replaced(1, V1, 2, V2)]}
     report, _ = check({111: page}, ["My Example-111-1-0-1600000001.7z"])
-    assert (report.packages[0].file_id, report.packages[0].update.file_id) == (1, 2)
+    assert (report.packages[0].file_id, report.packages[0].updates[0].file_id) == (1, 2)
 
 
 @pytest.mark.parametrize("name, files", [

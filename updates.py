@@ -132,7 +132,7 @@ class Package:
     file_id: int = 0  # 0 = not identified
     identified_by: str = ""
     md5: str = ""
-    update: ModFile | None = None
+    updates: list[ModFile] = field(default_factory=list)  # several: the user picks
     maybe: list[ModFile] = field(default_factory=list)
 
     @property
@@ -200,29 +200,43 @@ def _mod_id_by_md5(client: NexusClient, game: str, pkg: Package) -> None:
 
 
 # -- Updates --
-def find_update(file_id: int, page: ModFiles) -> ModFile | None:
-    """The last file in the update chain that can still be downloaded. A file
-    that is itself old may also lead to another old one, as in MO2."""
-    successor = {}
-    # if a file was replaced more than once, the latest upload counts
-    for u in sorted(page.updates, key=lambda u: u.uploaded):
-        successor[u.old_file_id] = u.new_file_id
-    chain, seen = [], {file_id}
-    current = file_id
-    while (current := successor.get(current)) and current not in seen:
-        seen.add(current)
-        chain.append(current)
+def find_updates(file_id: int, page: ModFiles) -> list[ModFile]:
+    """The files that replace this one: the last file that can still be
+    downloaded on each way the update history leads from it. More than one
+    when the author marked a file as replaced by several - the user picks
+    then, nothing is guessed. A file that is itself old may also lead to
+    another old one, as in MO2. Oldest upload first."""
+    after: dict[int, set[int]] = {}
+    for u in page.updates:
+        after.setdefault(u.old_file_id, set()).add(u.new_file_id)
+
+    def reach(start: int) -> set[int]:
+        """Every file the history leads to from start, but never back to
+        the package's own file."""
+        seen, todo = set(), [start]
+        while todo:
+            for n in after.get(todo.pop(), ()):
+                if n not in seen and n != file_id:
+                    seen.add(n)
+                    todo.append(n)
+        return seen
     by_id = {f.file_id: f for f in page.files}
-    listed = [by_id[i] for i in reversed(chain) if i in by_id]
-    for f in listed:
-        if f.category_id in ACTIVE:
-            return f
+    later = {i: by_id[i] for i in reach(file_id) if i in by_id}
+
+    def last(fits) -> list[ModFile]:
+        """The files that fit with none that fit after them."""
+        fit = [f for f in later.values() if fits(f)]
+        ends = [f for f in fit if not any(
+            i != f.file_id and i in later and fits(later[i]) for i in reach(f.file_id))]
+        if fit and not ends:  # files that replace each other: the latest
+            ends = [max(fit, key=lambda f: (f.uploaded, f.file_id))]
+        return sorted(ends, key=lambda f: (f.uploaded, f.file_id))
+    if ends := last(lambda f: f.category_id in ACTIVE):
+        return ends
     own = by_id.get(file_id)
     if own is None or own.category_id not in ACTIVE:
-        for f in listed:
-            if f.category_id != REMOVED:
-                return f
-    return None
+        return last(lambda f: f.category_id != REMOVED)
+    return []
 
 
 def find_maybe(file_id: int, page: ModFiles) -> list[ModFile]:
@@ -262,8 +276,10 @@ def _entry(pkg: Package, page: ModFiles) -> dict:
 
     def newer(f: ModFile) -> dict:
         return {"file_id": f.file_id, "file_name": f.file_name, "version": f.version}
-    if pkg.update:
-        data["update"] = newer(pkg.update)
+    if len(pkg.updates) == 1:
+        data["update"] = newer(pkg.updates[0])
+    elif pkg.updates:  # the user picks when downloading
+        data["choices"] = [newer(f) for f in pkg.updates]
     elif pkg.maybe:
         data["maybe"] = [newer(f) for f in pkg.maybe]
     return data
@@ -291,11 +307,11 @@ def _check_page(client: NexusClient, game: str, packages: list[Package],
     for pkg in packages:
         if not pkg.file_id:
             continue
-        pkg.update = find_update(pkg.file_id, page)
-        if pkg.update is None:
+        pkg.updates = find_updates(pkg.file_id, page)
+        if not pkg.updates:
             pkg.maybe = [f for f in find_maybe(pkg.file_id, page) if not present(f)]
-        elif present(pkg.update):
-            pkg.update = None
+        elif any(map(present, pkg.updates)):  # already has one of them
+            pkg.updates = []
         results.put(pkg.name, _entry(pkg, page))
 
 
@@ -400,18 +416,20 @@ def check_folder(client: NexusClient, folder: str, game: str,
 
 # -- Command line --
 def _print_report(report: Report) -> None:
-    groups = {"update": [], "maybe": [], "current": [], "unidentified": []}
+    groups = {"update": [], "choices": [], "maybe": [], "current": [], "unidentified": []}
     for p in report.packages:
         if not p.file_id:
             groups["unidentified"].append(p.name)
-        elif p.update:
-            groups["update"].append(f"{p.name}\n      -> {p.update.file_name}")
+        elif p.updates:
+            groups["update" if len(p.updates) == 1 else "choices"].append(
+                "\n      -> ".join([p.name, *(f.file_name for f in p.updates)]))
         elif p.maybe:
             groups["maybe"].append("\n      ?  ".join([p.name, *(f.file_name for f in p.maybe)]))
         else:
             groups["current"].append(p.name)
     for title, lines in (
             ("Update available", groups["update"]),
+            ("More than one update - you choose when downloading", groups["choices"]),
             ("Newer file, not marked as an update", groups["maybe"]),
             ("No newer file", groups["current"]),
             ("Not identified", groups["unidentified"]),

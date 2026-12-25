@@ -47,6 +47,7 @@ class DownloadItem:
         # file is kept.
         self.expected_md5 = expected_md5.lower()
         self.started = False  # its download thread has been scheduled
+        self.held = False  # paused by DownloadManager.hold, not by the user
         self._lock = threading.Lock()
         self._pause_event = threading.Event()
         self._pause_event.set()  # starts unpaused
@@ -78,6 +79,7 @@ class DownloadManager:
         self._on_change = on_change
         self._max_parallel = 1
         self._active = 0
+        self._holds = 0  # while above 0, the queue is stopped (hold)
 
     def items(self) -> list[DownloadItem]:
         with self._lock:
@@ -141,11 +143,53 @@ class DownloadManager:
             self._items.extend(items)
         self._notify()
 
+    def hold(self) -> None:
+        """Stop the queue: no download starts, and running ones pause,
+        until release(). Holds add up: the queue goes on after the last
+        release."""
+        with self._lock:
+            self._holds += 1
+            if self._holds > 1:
+                return
+        for item in self.items():
+            with item._lock:
+                if item.state == State.DOWNLOADING:
+                    self._pause_held(item)
+        self._notify()
+
+    def release(self) -> None:
+        """End a hold; after the last one, the downloads it paused go on
+        and the queue starts again. Ones the user paused stay paused."""
+        with self._lock:
+            if self._holds == 0:
+                return
+            self._holds -= 1
+            if self._holds:
+                return
+        for item in self.items():
+            with item._lock:
+                if item.held:
+                    item.held = False
+                    if item.state == State.PAUSED:
+                        item.state = State.DOWNLOADING
+                        item._pause_event.set()
+        self._notify()
+        self._start_queued()
+
+    @staticmethod
+    def _pause_held(item: DownloadItem) -> None:
+        """Pause a download for a hold; the caller holds item._lock."""
+        item.state = State.PAUSED
+        item.held = True
+        item._pause_event.clear()
+
     def _start_queued(self) -> None:
         """Start queued items, in the order they were added, while there are
-        free slots."""
+        free slots and the queue is not held."""
         start = []
         with self._lock:
+            if self._holds:
+                return
             for item in self._items:
                 if self._active >= self._max_parallel:
                     break
@@ -257,6 +301,8 @@ class DownloadManager:
             if item.state != State.QUEUED:  # cancelled while queued
                 return
             item.state = State.DOWNLOADING
+            if self._holds:  # a hold began as it was starting
+                self._pause_held(item)
         self._notify()
 
         dest = Path(item.dest_dir) / item.file_name

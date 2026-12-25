@@ -206,6 +206,49 @@ header #btn-cancel-queued { font-size: 13px; }
     z-index: 100;
 }
 
+#choice-overlay {
+    position: fixed;
+    inset: 0;
+    background: var(--overlay);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 200; /* above Settings */
+}
+
+#choice-dialog {
+    background: var(--dialog-bg);
+    border-radius: 10px;
+    padding: 24px;
+    width: 560px;
+    max-width: 90vw;
+    max-height: 90vh;
+    overflow-y: auto;
+    box-shadow: var(--shadow);
+}
+
+#choice-dialog h2 { font-size: 18px; margin-bottom: 12px; }
+#choice-dialog p { margin-bottom: 12px; overflow-wrap: anywhere; }
+
+#choice-options {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+#choice-dialog button {
+    padding: 7px 14px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--bg-secondary);
+    color: var(--text);
+    cursor: pointer;
+    text-align: left;
+    overflow-wrap: anywhere;
+}
+
+#choice-dialog button:hover { background: var(--bg-hover); }
+
 #settings-dialog {
     background: var(--dialog-bg);
     border-radius: 10px;

@@ -106,8 +106,30 @@ document.getElementById('btn-choice-download').addEventListener('click', () => {
     if (ids.length) answerChoice(ids);
 });
 document.getElementById('btn-choice-skip').addEventListener('click', () => answerChoice([]));
+
+// -- Replace File pop-up: an update is already in the folder. The queue is
+// stopped until it is answered; Skip (or Escape) keeps the file. --
+const replaceOverlay = document.getElementById('replace-overlay');
+let replaceId = null;
+function answerReplace(replace) {
+    if (replaceId === null) return;
+    const id = replaceId;
+    replaceId = null;
+    replaceOverlay.classList.add('hidden');
+    api().answer_choice(id, replace);
+}
+window.onAskReplace = (ask) => {
+    replaceId = ask.id;
+    document.getElementById('replace-text').textContent = `${ask.file_name} already exists.`;
+    replaceOverlay.classList.remove('hidden');
+};
+document.getElementById('btn-replace').addEventListener('click', () => answerReplace(true));
+document.getElementById('btn-replace-skip').addEventListener('click', () => answerReplace(false));
+
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && choiceId !== null) answerChoice([]);
+    if (e.key !== 'Escape') return;
+    if (choiceId !== null) answerChoice([]);
+    if (replaceId !== null) answerReplace(false);
 });
 
 // -- Context Menu --

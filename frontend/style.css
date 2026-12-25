@@ -206,7 +206,7 @@ header #btn-cancel-queued { font-size: 13px; }
     z-index: 100;
 }
 
-#choice-overlay {
+#choice-overlay, #replace-overlay {
     position: fixed;
     inset: 0;
     background: var(--overlay);
@@ -216,7 +216,7 @@ header #btn-cancel-queued { font-size: 13px; }
     z-index: 200; /* above Settings */
 }
 
-#choice-dialog {
+#choice-dialog, #replace-dialog {
     background: var(--dialog-bg);
     border-radius: 10px;
     padding: 24px;
@@ -227,8 +227,8 @@ header #btn-cancel-queued { font-size: 13px; }
     box-shadow: var(--shadow);
 }
 
-#choice-dialog h2 { font-size: 18px; margin-bottom: 12px; }
-#choice-dialog p { margin-bottom: 12px; overflow-wrap: anywhere; }
+#choice-dialog h2, #replace-dialog h2 { font-size: 18px; margin-bottom: 12px; }
+#choice-dialog p, #replace-dialog p { margin-bottom: 12px; overflow-wrap: anywhere; }
 
 #choice-options {
     display: flex;
@@ -251,7 +251,7 @@ header #btn-cancel-queued { font-size: 13px; }
 #choice-options label:hover { background: var(--bg-hover); }
 #choice-options input { margin-top: 2px; flex: none; }
 
-#choice-dialog button {
+#choice-dialog button, #replace-dialog button {
     padding: 7px 14px;
     border: 1px solid var(--border);
     border-radius: 5px;
@@ -262,7 +262,8 @@ header #btn-cancel-queued { font-size: 13px; }
     overflow-wrap: anywhere;
 }
 
-#choice-dialog button:hover:enabled { background: var(--bg-hover); }
+#choice-dialog button:hover:enabled,
+#replace-dialog button:hover { background: var(--bg-hover); }
 #choice-dialog button:disabled { opacity: 0.5; cursor: default; }
 
 #settings-dialog {

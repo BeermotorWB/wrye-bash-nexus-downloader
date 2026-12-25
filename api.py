@@ -147,8 +147,8 @@ class Api:
         self._dl_mgr.clear_completed()
 
     def answer_choice(self, id: str, answer):
-        """The user's answer to a choice pop-up: the checked file IDs, none
-        for Skip."""
+        """The user's answer to a pop-up (_ask): for Select Files the
+        checked file IDs, none for Skip; for Replace File, True to replace."""
         with self._lock:
             waiting = self._answers.get(id)
         if waiting is not None:
@@ -398,52 +398,87 @@ class Api:
                     return
 
     def _queue_update(self, client: NexusClient, req, mod_id: int, file_id: int) -> bool:
-        """Queue one file of a request; False if the rest must not be tried."""
+        """Queue one file of a request; False if the rest must not be tried.
+        A file already in the folder is never overwritten unless the user
+        says so in the Replace File pop-up, which comes before Nexus is asked
+        for a download link."""
         with self._choice_lock:
-            pass  # nothing is asked of Nexus while a choice pop-up is up
+            pass  # nothing is asked of Nexus while a pop-up is up
         label = f"{req.game} mod {mod_id}, file {file_id}"
+        info, go_on = self._from_nexus(
+            label, lambda: client.file_details(req.game, mod_id, file_id))
+        if info is None:
+            return go_on
+        name = safe_filename(info.file_name)
+        if not name:
+            self._emit_error(f"Nexus gave no file name for {label}.")
+            return True
+        id = f"upd-{req.game}-{file_id}"
+        path = os.path.join(req.folder, name)
+        if os.path.exists(path) and not self._replace(name):
+            self._dl_mgr.add_skipped(id, req.folder, name, os.path.getsize(path))
+            return True
+        links, go_on = self._from_nexus(
+            label, lambda: client.generate_download_link(req.game, mod_id, file_id))
+        if links is None:
+            return go_on
+        if not links:
+            self._emit_error(f"Nexus gave no download link for {label}.")
+            return True
+        self._add_update(id, links[0].uri, req.folder, name, info.size_in_bytes or 0)
+        return True
+
+    def _from_nexus(self, label: str, call):
+        """call() with a Waiting row for label. Returns (answer, go_on): the
+        answer is None if the call failed or the user cancelled the row;
+        go_on is False after a rate limit, when the rest must not be tried."""
         stop_waiting = self._show_waiting(label)
         try:
-            info = client.file_details(req.game, mod_id, file_id)
-            links = client.generate_download_link(req.game, mod_id, file_id)
+            answer = call()
         except RateLimitedError as e:
             stop_waiting()
             self._emit_error(f"Stopped downloading updates: {e}")
-            return False
+            return None, False
         except Exception as e:
             if not stop_waiting():
                 self._emit_error(f"Could not download {label}: {e}")
-            return True
+            return None, True
         if stop_waiting():
-            return True  # the user cancelled its row
-        name = safe_filename(info.file_name)
-        if not links or not name:
-            self._emit_error(f"Nexus gave no download link for {label}.")
-            return True
-        self._add_update(f"upd-{req.game}-{file_id}", links[0].uri, req.folder,
-                         name, info.size_in_bytes or 0)
-        return True
+            return None, True  # the user cancelled its row
+        return answer, True
 
-    def _choose(self, choice: Choice) -> list[int]:
-        """Ask which of a package's updates to download, in a pop-up over the
-        window, which comes to the front. The queue stops until the user
-        answers: nothing downloads and nothing is asked of Nexus. Returns
-        the file IDs checked, in the pop-up's order; none for Skip."""
+    def _ask(self, show, default):
+        """Ask the user in a pop-up over the window, which comes to the
+        front. The queue stops until the user answers: nothing downloads and
+        nothing is asked of Nexus. show(id) opens the pop-up and returns
+        False if there is no window to show it in. Returns the answer, or
+        default if there is no window."""
         with self._choice_lock:
             self._show_and_focus()
-            id = self._new_id("choice-")
-            waiting = [threading.Event(), []]
+            id = self._new_id("ask-")
+            waiting = [threading.Event(), default]
             with self._lock:
                 self._answers[id] = waiting
             self._dl_mgr.hold()
             try:
-                if self._show_choice(id, choice):
+                if show(id):
                     waiting[0].wait()
             finally:
                 with self._lock:
                     self._answers.pop(id, None)
                 self._dl_mgr.release()
-        answer = waiting[1]
+        return waiting[1]
+
+    def _replace(self, name: str) -> bool:
+        """Ask whether to download a file again over the one of that name in
+        the folder (Replace File pop-up); no window means no."""
+        return self._ask(lambda id: self._show_replace(id, name), False) is True
+
+    def _choose(self, choice: Choice) -> list[int]:
+        """Ask which of a package's updates to download (Select Files
+        pop-up, see _ask). Returns the file IDs checked, in the pop-up's
+        order; none for Skip."""
+        answer = self._ask(lambda id: self._show_choice(id, choice), [])
         if not isinstance(answer, list):
             return []
         checked = {a for a in answer
@@ -451,13 +486,9 @@ class Api:
         return [i for i in choice.file_ids() if i in checked]
 
     def _add_update(self, id: str, url: str, folder: str, name: str, size: int):
-        """Queue a download into folder, unless the file is there already
-        (listed as Skipped) or already in the list."""
-        path = os.path.join(folder, name)
+        """Queue a download into folder, unless it is in the list already and
+        not finished. _queue_update has asked before replacing a file."""
         with self._upd_lock:
-            if os.path.exists(path):
-                self._dl_mgr.add_skipped(id, folder, name, os.path.getsize(path))
-                return
             key = (os.path.normcase(folder), name.lower())
             if any((os.path.normcase(i.dest_dir), i.file_name.lower()) == key
                    and i.state not in FINISHED for i in self._dl_mgr.items()):
@@ -681,6 +712,15 @@ class Api:
             {"file_id": o.file_id, "file_name": o.file_name, "version": o.version}
             for o in choice.options]})
         w.evaluate_js(f"window.onChooseUpdate && window.onChooseUpdate({ask})")
+        return True
+
+    def _show_replace(self, id: str, name: str) -> bool:
+        """Open the Replace File pop-up; False if there is no window."""
+        w = self._window
+        if not w:
+            return False
+        ask = json.dumps({"id": id, "file_name": name})
+        w.evaluate_js(f"window.onAskReplace && window.onAskReplace({ask})")
         return True
 
     def _emit_error(self, msg: str):

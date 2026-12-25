@@ -60,7 +60,8 @@ The tests use a local HTTP server and never contact Nexus. The release workflow 
 # the window (needs a Nexus Premium account):
 # {"folder": "...", "game": "skyrimspecialedition",
 #  "files": [{"mod_id": 1234, "file_id": 5678}]}
-# Each file is saved in that folder under Nexus's file name, without asking.
+# Each file is saved in that folder under Nexus's file name. If a file of
+# that name is there already, the Replace File pop-up asks first.
 # A package whose file was marked as replaced by more than one comes as
 #   {"mod_id": 1234, "package": "Some Mod.7z", "choices":
 #    [{"file_id": 5679, "file_name": "...", "version": "..."}, ...]}

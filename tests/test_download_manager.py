@@ -132,6 +132,24 @@ def test_skipped_item(tmp_path):
     assert m.items() == []
 
 
+def test_new_row_replaces_the_finished_row_of_its_id(http_server, tmp_path):
+    """A file downloaded, then asked for again and skipped: one row, and
+    deleting the Skipped row keeps the file the first row downloaded."""
+    srv, url = http_server(lambda req: reply(req, body=CONTENT))
+    m = DownloadManager(None)
+    done = wait_finished(m.add("upd-1", url, str(tmp_path), "upd.7z", 0))
+    assert done.state == State.DONE
+    skipped = m.add_skipped("upd-1", str(tmp_path), "upd.7z", len(CONTENT))
+    assert m.items() == [skipped]
+    m.delete("upd-1")
+    assert (tmp_path / "upd.7z").read_bytes() == CONTENT
+    # downloaded again (the user said Replace): the file is replaced
+    (tmp_path / "upd.7z").write_bytes(b"old")
+    again = wait_finished(m.add("upd-1", url, str(tmp_path), "upd.7z", 0))
+    assert again.state == State.DONE and m.items() == [again]
+    assert (tmp_path / "upd.7z").read_bytes() == CONTENT
+
+
 def blocking_server(http_server):
     """Holds /hold until released; records request paths in order."""
     release = threading.Event()

@@ -89,6 +89,7 @@ class FakeClient:
 
     def generate_download_link(self, game, mod_id, file_id, key="", expires=""):
         assert not key and not expires  # Premium: no key from the website
+        FakeClient.linked.append(file_id)
         return [SimpleNamespace(uri=f"https://cdn.example/{file_id}")]
 
 
@@ -96,7 +97,7 @@ class FakeClient:
 def window(tmp_path, monkeypatch):
     """An Api with a fake Nexus; added downloads are recorded, not run."""
     FakeClient.premium, FakeClient.fail, FakeClient.limit_at = True, {}, 0
-    FakeClient.asked = []
+    FakeClient.asked, FakeClient.linked = [], []
     monkeypatch.setattr(api_module, "NexusClient", FakeClient)
     a = Api(Config(api_key="test-key", download_dir=str(tmp_path / "elsewhere")), [])
     errors, added, shown = [], [], []
@@ -120,12 +121,39 @@ def test_queues_each_file_into_the_folder(window):
     assert window.api._dl_mgr.items() == []  # no Waiting rows left
 
 
-def test_file_already_there_is_skipped(window, tmp_path):
+def test_file_already_there_without_a_window_is_skipped(window, tmp_path):
     (tmp_path / "Mod 11_ new.7z").write_bytes(b"12345")
     window.api._update_downloads(_req(window.folder, 11))
-    assert window.added == []
+    assert window.added == [] and FakeClient.linked == []
     [item] = window.api._dl_mgr.items()
     assert (item.state, item.file_name, item.total_bytes) == (State.SKIPPED, "Mod 11_ new.7z", 5)
+    assert (tmp_path / "Mod 11_ new.7z").read_bytes() == b"12345"
+
+
+@pytest.mark.parametrize("answer", [True, False, "yes", 1, None])
+def test_file_already_there_asks_to_replace(window, tmp_path, monkeypatch, answer):
+    """Replace File: the queue is held while it is up; only True replaces.
+    Skip keeps the file and asks Nexus for no link."""
+    (tmp_path / "Mod 11_ new.7z").write_bytes(b"12345")
+    asked, holds = [], []
+    monkeypatch.setattr(window.api._dl_mgr, "hold", lambda: holds.append("hold"))
+    monkeypatch.setattr(window.api._dl_mgr, "release", lambda: holds.append("release"))
+
+    def show(id, name):
+        asked.append((name, list(holds)))
+        window.api.answer_choice(id, answer)
+        return True
+    monkeypatch.setattr(window.api, "_show_replace", show)
+    window.api._update_downloads(_req(window.folder, 11, 12))
+    assert asked == [("Mod 11_ new.7z", ["hold"])]  # 12 is not there: not asked
+    assert holds == ["hold", "release"]
+    replaced = answer is True
+    assert [a[0] for a in window.added] == (
+        ["upd-examplegame-11"] if replaced else []) + ["upd-examplegame-12"]
+    assert FakeClient.linked == ([11] if replaced else []) + [12]
+    skipped = [i.file_name for i in window.api._dl_mgr.items()]
+    assert skipped == ([] if replaced else ["Mod 11_ new.7z"])
+    assert (tmp_path / "Mod 11_ new.7z").read_bytes() == b"12345"
 
 
 def test_file_already_downloading_is_not_added_twice(window, monkeypatch):

@@ -96,8 +96,7 @@ class DownloadManager:
             expected_md5: str = "") -> DownloadItem:
         """Queue a download; it starts when a slot is free."""
         item = DownloadItem(id, url, dest_dir, file_name, total_bytes, expected_md5)
-        with self._lock:
-            self._items.append(item)
+        self._append(item)
         self._notify()
         self._start_queued()
         return item
@@ -109,10 +108,18 @@ class DownloadManager:
         item.state = State.SKIPPED
         item.done_bytes = size
         item.started = True
-        with self._lock:
-            self._items.append(item)
+        self._append(item)
         self._notify()
         return item
+
+    def _append(self, item: DownloadItem) -> None:
+        """Add a row. A finished row with the same ID leaves the list, its
+        files untouched: rows are found by ID, and Delete on the new row
+        must never delete what the old one downloaded."""
+        with self._lock:
+            self._items = [i for i in self._items
+                           if not (i.id == item.id and i.state in FINISHED)]
+            self._items.append(item)
 
     def add_waiting(self, id: str, label: str) -> DownloadItem:
         """List a link that is still waiting for Nexus to answer, so a slow API

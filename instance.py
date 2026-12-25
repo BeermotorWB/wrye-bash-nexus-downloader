@@ -2,11 +2,21 @@
 pipe carries a browser link, or Wrye Bash's download request, from a later
 copy to it.
 
+One running copy per install folder: the mutex and the pipe are named after
+the folder the copy runs from, where its settings (and so its download
+folder) are kept. A copy hands links only to a running copy from its own
+folder - with one Wrye Bash per game install, the browser's link goes to the
+registered copy and Wrye Bash's requests to the copy in its own Apps folder,
+never to another install's window.
+
 Nothing listens on a network port. The pipe refuses clients on other
 computers, and with Windows's default pipe security only this account,
 administrators and SYSTEM may write to it. It takes one line per connection:
 an nxm:// or modl:// link, or a JSON object, and nothing else."""
 import ctypes
+import hashlib
+import os
+import sys
 import threading
 from ctypes import wintypes
 
@@ -14,8 +24,9 @@ from focus import allow_foreground
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-MUTEX_NAME = "WryeBashNXMDownloader_SingleInstance"
-# The session number is added: the mutex is per Windows session too
+# The install folder's tag is added to both; the session number to the pipe,
+# as the mutex is per Windows session too
+MUTEX_BASE = "WryeBashNXMDownloader_SingleInstance"
 PIPE_BASE = r"\\.\pipe\WryeBashNXMDownloader"
 LINK_SCHEMES = ("nxm://", "modl://")
 # Longest link taken; Nexus's links are a few hundred bytes
@@ -77,10 +88,30 @@ def set_receive_handler(handler):
         _on_receive = handler
 
 
+def install_folder() -> str:
+    """The folder this copy runs from: the exe's when built, the source's
+    otherwise. Its settings are kept there too (config.py)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def install_tag(folder: str | None = None) -> str:
+    """A short hash of the install folder, case and slashes ignored."""
+    folder = os.path.normcase(os.path.abspath(folder or install_folder()))
+    return hashlib.sha256(folder.encode("utf-8")).hexdigest()[:16]
+
+
+def mutex_name() -> str:
+    """The mutex of this install folder."""
+    return f"{MUTEX_BASE}_{install_tag()}"
+
+
 def try_be_primary() -> bool:
-    """Attempt to acquire the single-instance mutex. Returns True if primary."""
+    """Attempt to acquire this install folder's mutex. Returns True if
+    primary."""
     global _mutex_handle
-    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    handle = kernel32.CreateMutexW(None, False, mutex_name())
     if not handle:
         return False
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
@@ -92,11 +123,12 @@ def try_be_primary() -> bool:
 
 
 def pipe_name() -> str:
-    """The pipe of this Windows session."""
+    """The pipe of this install folder in this Windows session."""
+    base = f"{PIPE_BASE}-{install_tag()}"
     session = wintypes.DWORD()
     if not _ProcessIdToSessionId(_GetCurrentProcessId(), ctypes.byref(session)):
-        return PIPE_BASE
-    return f"{PIPE_BASE}-{session.value}"
+        return base
+    return f"{base}-{session.value}"
 
 
 def parse_message(data: bytes) -> str:

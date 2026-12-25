@@ -119,6 +119,23 @@ def test_release_stops_the_listener(pipe):
     instance.release_primary()  # harmless again
 
 
+def test_each_install_folder_has_its_own_names(monkeypatch):
+    """Copies in two install folders never hand links to each other; the
+    same folder spelled another way is the same install."""
+    one, two = r"C:\Games\One\Mopy\Apps", r"C:\Games\Two\Mopy\Apps"
+    tag = instance.install_tag(one)
+    assert tag == instance.install_tag(one.lower()) == instance.install_tag(
+        one.replace("\\", "/")) == instance.install_tag(one + "\\")
+    assert tag != instance.install_tag(two)
+    names = []
+    for folder in (one, two, one.upper()):
+        monkeypatch.setattr(instance, "install_folder", lambda f=folder: f)
+        names.append((instance.mutex_name(), instance.pipe_name()))
+    assert names[0] == names[2]
+    assert names[0][0] != names[1][0] and names[0][1] != names[1][1]
+    assert all(tag in n for n in names[0])
+
+
 def test_no_pipe_no_send(monkeypatch):
     monkeypatch.setattr(instance, "PIPE_BASE", rf"\\.\pipe\wbnxm-test-{uuid.uuid4().hex}")
     monkeypatch.setattr(instance, "allow_foreground", lambda: None)

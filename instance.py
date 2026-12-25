@@ -1,10 +1,11 @@
 """Single-instance gate: a Windows mutex picks the running copy, and a named
-pipe carries a browser link from a later copy to it.
+pipe carries a browser link, or Wrye Bash's download request, from a later
+copy to it.
 
 Nothing listens on a network port. The pipe refuses clients on other
 computers, and with Windows's default pipe security only this account,
-administrators and SYSTEM may write to it. It takes one nxm:// or modl://
-link per connection and nothing else."""
+administrators and SYSTEM may write to it. It takes one line per connection:
+an nxm:// or modl:// link, or a JSON object, and nothing else."""
 import ctypes
 import threading
 from ctypes import wintypes
@@ -19,6 +20,8 @@ PIPE_BASE = r"\\.\pipe\WryeBashNXMDownloader"
 LINK_SCHEMES = ("nxm://", "modl://")
 # Longest link taken; Nexus's links are a few hundred bytes
 MAX_LINK = 16 * 1024
+# Longest message taken: a download request lists every file it wants
+MAX_MESSAGE = 256 * 1024
 # How long a later copy waits for a busy pipe, in milliseconds
 SEND_WAIT_MS = 2000
 
@@ -96,16 +99,19 @@ def pipe_name() -> str:
     return f"{PIPE_BASE}-{session.value}"
 
 
-def parse_link(data: bytes) -> str:
-    """The link a later copy sent, or '' unless data is one nxm:// or
-    modl:// line of at most MAX_LINK bytes."""
-    if len(data) > MAX_LINK:
+def parse_message(data: bytes) -> str:
+    """What a later copy sent, or '' unless data is one line: an nxm:// or
+    modl:// link of at most MAX_LINK bytes, or a JSON object (a download
+    request, which the receiver reads) of at most MAX_MESSAGE bytes."""
+    if len(data) > MAX_MESSAGE:
         return ""
     lines = data.decode("utf-8", errors="replace").strip().splitlines()
     if len(lines) != 1:
         return ""
-    link = lines[0].strip()
-    return link if link.lower().startswith(LINK_SCHEMES) else ""
+    line = lines[0].strip()
+    if line.lower().startswith(LINK_SCHEMES):
+        return line if len(line.encode("utf-8")) <= MAX_LINK else ""
+    return line if line.startswith("{") else ""
 
 
 def _open_client(name: str):
@@ -119,13 +125,14 @@ def _open_client(name: str):
     return None
 
 
-def send_to_primary(url: str) -> bool:
-    """Send a URL to the running primary instance. Returns True on success."""
+def send_to_primary(message: str) -> bool:
+    """Send a link or a download request (one line) to the running primary
+    instance. Returns True on success."""
     allow_foreground()
     handle = _open_client(pipe_name())
     if handle is None:
         return False
-    data = (url + "\n").encode("utf-8")
+    data = (message + "\n").encode("utf-8")
     written = wintypes.DWORD()
     try:
         return bool(_WriteFile(handle, data, len(data), ctypes.byref(written), None)) and (
@@ -195,23 +202,23 @@ def _accept_loop(pipe):
 
 def _serve(pipe):
     try:
-        link = parse_link(_read_all(pipe))
+        message = parse_message(_read_all(pipe))
     finally:
         _DisconnectNamedPipe(pipe)
         _CloseHandle(pipe)
-    if link:
+    if message:
         with _lock:
             handler = _on_receive
         if handler:
-            handler(link)
+            handler(message)
 
 
 def _read_all(pipe) -> bytes:
-    """What the client wrote before closing, stopping past MAX_LINK."""
+    """What the client wrote before closing, stopping past MAX_MESSAGE."""
     data = b""
     buf = ctypes.create_string_buffer(4096)
     got = wintypes.DWORD()
-    while len(data) <= MAX_LINK:
+    while len(data) <= MAX_MESSAGE:
         if not _ReadFile(pipe, buf, len(buf), ctypes.byref(got), None) or not got.value:
             break  # the client closed the pipe
         data += buf.raw[:got.value]

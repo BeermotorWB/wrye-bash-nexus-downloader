@@ -56,6 +56,14 @@ The tests use a local HTTP server and never contact Nexus. The release workflow 
 # per line on standard output: progress, then the result
 "Wrye Bash Nexus Downloader.exe" --check-list < request.json
 
+# Download the updates Wrye Bash lists, given as JSON on standard input, in
+# the window (needs a Nexus Premium account):
+# {"folder": "...", "game": "skyrimspecialedition",
+#  "files": [{"mod_id": 1234, "file_id": 5678}]}
+# Each file is saved in that folder under Nexus's file name, without asking.
+# If the window is already open, the request goes to it and this copy exits
+"Wrye Bash Nexus Downloader.exe" --download-list < request.json
+
 # Handle an NXM link (browser invocation)
 "Wrye Bash Nexus Downloader.exe" "nxm://skyrimspecialedition/mods/12604/files/12345?key=xxx&expires=yyy"
 
@@ -66,7 +74,7 @@ The tests use a local HTTP server and never contact Nexus. The release workflow 
 "Wrye Bash Nexus Downloader.exe" "modl://skyrimspecialedition/?url=https://..."
 ```
 
-When launched without arguments, the app opens the main GUI window. It runs as a single instance — subsequent launches with an NXM link forward the link to the running instance through a named pipe. The pipe refuses connections from other computers and takes only one `nxm://` or `modl://` link at a time; the app opens no network port.
+When launched without arguments, the app opens the main GUI window. It runs as a single instance — subsequent launches with an NXM link or a download request forward it to the running instance through a named pipe. The pipe refuses connections from other computers and takes only one line at a time, an `nxm://` or `modl://` link or a JSON download request; the app opens no network port.
 
 ## Config
 

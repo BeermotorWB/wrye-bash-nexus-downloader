@@ -21,9 +21,19 @@ MODL = "modl://skyrimspecialedition/?url=https://example.com/a.7z"
     (NXM.encode() + b"\n" + MODL.encode() + b"\n", ""),
     (b"", ""),
     (b"nxm://" + b"a" * instance.MAX_LINK, ""),
+    (b'{"folder": "C:/x", "files": []}\n', '{"folder": "C:/x", "files": []}'),
+    (b'{"a": 1}\n{"b": 2}\n', ""),
+    (b"[1, 2]", ""),
 ])
-def test_parse_link(data, want):
-    assert instance.parse_link(data) == want
+def test_parse_message(data, want):
+    assert instance.parse_message(data) == want
+
+
+def test_long_request_fits():
+    request = '{"files": [' + ", ".join(['{"mod_id": 1, "file_id": 2}'] * 5000) + "]}"
+    assert len(request) > instance.MAX_LINK
+    assert instance.parse_message(request.encode()) == request
+    assert instance.parse_message(b"{" + b" " * instance.MAX_MESSAGE + b"}") == ""
 
 
 def test_no_network_socket():
@@ -61,6 +71,14 @@ def test_link_reaches_the_running_copy(pipe):
     assert instance.send_to_primary(NXM)
     assert arrived.wait(5)
     assert got == [NXM]
+
+
+def test_request_reaches_the_running_copy(pipe):
+    got, arrived = pipe
+    request = '{"files": [' + ", ".join(['{"mod_id": 1, "file_id": 2}'] * 5000) + "]}"
+    assert instance.send_to_primary(request)
+    assert arrived.wait(5)
+    assert got == [request]
 
 
 def test_takes_one_link_after_another(pipe):

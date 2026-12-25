@@ -12,7 +12,7 @@ import webview
 
 import archive
 from config import Config
-from download_manager import DownloadManager, State, file_md5, safe_filename
+from download_manager import FINISHED, DownloadManager, State, file_md5, safe_filename
 from modl_parser import parse_modl
 from nexus_client import NexusAPIError, NexusClient, RateLimitedError, RevisionModFile
 from nxm_parser import is_collection_url, parse_collection, parse_nxm
@@ -21,6 +21,7 @@ import registry
 
 PREMIUM_NEEDED = ("downloading collections needs a Nexus Premium account "
                   "(Nexus refused the download link: HTTP 403)")
+UPDATES_NEED_PREMIUM = "Downloading directly from Nexus requires a Premium account."
 
 
 @dataclass
@@ -111,6 +112,9 @@ class Api:
         # collections that are still queuing their mods
         self._coll_lock = threading.Lock()
         self._runs: dict[int, CollectionRun] = {}
+        # checks a download for Wrye Bash against the list and adds it, so
+        # that two requests never write the same file
+        self._upd_lock = threading.Lock()
 
     @property
     def _window(self):
@@ -249,6 +253,20 @@ class Api:
             return
         threading.Thread(target=target, args=(link,), daemon=True).start()
 
+    def handle_update_request(self, req):
+        """Download the files Wrye Bash asked for (an
+        update_downloads.DownloadRequest) straight into its Bash Installers
+        folder, without a Save dialog (called from IPC or startup)."""
+        self._show_and_focus()
+        if not self.cfg.api_key:
+            self._emit_error("No Nexus API key is set. Open Settings to add one.")
+            return
+        if not os.path.isdir(req.folder):
+            self._emit_error(f"Not a folder: {req.folder}")
+            return
+        threading.Thread(target=self._start_update_downloads, args=(req,),
+                         daemon=True).start()
+
     def handle_modl_url(self, url: str):
         """Process a modl:// URL."""
         try:
@@ -330,6 +348,68 @@ class Api:
         with self._lock:
             self._next_id += 1
             return f"{prefix}{self._next_id}"
+
+    # -- Updates for Wrye Bash --
+    def _start_update_downloads(self, req):
+        try:
+            self._update_downloads(req)
+        except Exception as e:
+            self._emit_error(f"Update download error: {e}")
+
+    def _update_downloads(self, req):
+        """Queue each file of the request, two API requests each: its details
+        (for its name and size) and its download link, which Nexus gives
+        without the website's key only to Premium accounts."""
+        client = NexusClient(self.cfg.api_key)
+        stop_waiting = self._show_waiting(f"{len(req.files)} updates for Wrye Bash")
+        try:
+            _, premium = client.validate_key()
+        except Exception as e:
+            if not stop_waiting():
+                self._emit_error(f"Update download error: {e}")
+            return
+        if stop_waiting():
+            return
+        if not premium:
+            self._emit_error(UPDATES_NEED_PREMIUM)
+            return
+        self._set_parallel_limit(premium)
+        for mod_id, file_id in req.files:
+            label = f"{req.game} mod {mod_id}, file {file_id}"
+            stop_waiting = self._show_waiting(label)
+            try:
+                info = client.file_details(req.game, mod_id, file_id)
+                links = client.generate_download_link(req.game, mod_id, file_id)
+            except RateLimitedError as e:
+                stop_waiting()
+                self._emit_error(f"Stopped downloading updates: {e}")
+                return
+            except Exception as e:
+                if not stop_waiting():
+                    self._emit_error(f"Could not download {label}: {e}")
+                continue
+            if stop_waiting():
+                continue  # the user cancelled its row
+            name = safe_filename(info.file_name)
+            if not links or not name:
+                self._emit_error(f"Nexus gave no download link for {label}.")
+                continue
+            self._add_update(f"upd-{req.game}-{file_id}", links[0].uri, req.folder,
+                             name, info.size_in_bytes or 0)
+
+    def _add_update(self, id: str, url: str, folder: str, name: str, size: int):
+        """Queue a download into folder, unless the file is there already
+        (listed as Skipped) or already in the list."""
+        path = os.path.join(folder, name)
+        with self._upd_lock:
+            if os.path.exists(path):
+                self._dl_mgr.add_skipped(id, folder, name, os.path.getsize(path))
+                return
+            key = (os.path.normcase(folder), name.lower())
+            if any((os.path.normcase(i.dest_dir), i.file_name.lower()) == key
+                   and i.state not in FINISHED for i in self._dl_mgr.items()):
+                return
+            self._dl_mgr.add(id, url, folder, name, size)
 
     # -- Collections --
     def _start_collection_download(self, link):

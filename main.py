@@ -50,6 +50,15 @@ def main():
             import updates
             sys.exit(updates.main_list())
 
+    # Wrye Bash's download request, on standard input
+    request = None
+    if args and args[0].lower() == "--download-list":
+        import update_downloads
+        try:
+            request = update_downloads.parse_download_request(sys.stdin.buffer.read())
+        except (AttributeError, OSError, ValueError):  # no stdin, or not a request
+            sys.exit(2)
+
     # Detect nxm:// or modl:// URL in argv
     link_url = ""
     for arg in args:
@@ -61,7 +70,9 @@ def main():
     # Single-instance gate
     is_primary = instance.try_be_primary()
     if not is_primary:
-        if link_url:
+        if request is not None:
+            instance.send_to_primary(request.line())
+        elif link_url:
             instance.send_to_primary(link_url)
         return
 
@@ -72,13 +83,19 @@ def main():
     window_ref = []
     api = Api(cfg, window_ref)
 
-    # IPC handler: when secondary sends a URL
+    # IPC handler: when secondary sends a URL or a download request
     def on_ipc_receive(url: str):
         lower = url.lower()
         if lower.startswith("modl://"):
             api.handle_modl_url(url)
         elif lower.startswith("nxm://"):
             api.handle_nxm_url(url)
+        elif url.startswith("{"):
+            import update_downloads
+            try:
+                api.handle_update_request(update_downloads.parse_download_request(url))
+            except ValueError:
+                pass  # not a request: dropped, like any other stray message
         w = window_ref[0] if window_ref else None
         if w:
             w.show()
@@ -87,7 +104,9 @@ def main():
 
     # Handle initial link after window loads
     def on_loaded():
-        if link_url:
+        if request is not None:
+            api.handle_update_request(request)
+        elif link_url:
             lower = link_url.lower()
             if lower.startswith("modl://"):
                 api.handle_modl_url(link_url)

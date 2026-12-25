@@ -46,6 +46,9 @@ def main():
         elif flag == "--check-updates":
             import updates
             sys.exit(updates.main(args[1:]))
+        elif flag == "--check-list":
+            import updates
+            sys.exit(updates.main_list())
 
     # Detect nxm:// or modl:// URL in argv
     link_url = ""

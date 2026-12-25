@@ -49,12 +49,12 @@ The tests use a local HTTP server and never contact Nexus. The release workflow 
 # writes what it finds to wbnexus.json in that folder
 "Wrye Bash Nexus Downloader.exe" --check-updates "C:/path/to/Bash Installers" skyrimspecialedition
 
-# The same, using mod IDs saved by Wrye Bash before the ones in the names
-# (ids.json: {"archive name.7z": 1234, ...})
-"Wrye Bash Nexus Downloader.exe" --check-updates "C:/path/to/Bash Installers" skyrimspecialedition --ids ids.json
-
-# Check only some archives; one without a mod ID is looked up by its MD5
-"Wrye Bash Nexus Downloader.exe" --check-updates "C:/path/to/Bash Installers" skyrimspecialedition --only "Some Mod.7z"
+# Check the archives Wrye Bash lists, given as JSON on standard input:
+# {"folder": "...", "game": "skyrimspecialedition",
+#  "packages": [{"name": "Some Mod.7z", "mod_id": 1234}, {"name": "Other.7z"}]}
+# One without a mod ID is looked up by its MD5. Answers with one JSON object
+# per line on standard output: progress, then the result
+"Wrye Bash Nexus Downloader.exe" --check-list < request.json
 
 # Handle an NXM link (browser invocation)
 "Wrye Bash Nexus Downloader.exe" "nxm://skyrimspecialedition/mods/12604/files/12345?key=xxx&expires=yyy"

@@ -2,7 +2,8 @@
 folder) and writes what it learned to one file there, wbnexus.json.
 Downloads nothing.
 
-Usage: updates.py <folder> <game domain> [--ids FILE] [--only ARCHIVE]...
+Usage: --check-updates <folder> <game domain>
+   or: --check-list, with a JSON request on standard input (main_list)
 """
 import argparse
 import json
@@ -21,8 +22,8 @@ from nexus_client import ModFile, ModFiles, NexusAPIError, NexusClient, RateLimi
 
 FORMAT = 1
 RESULTS_NAME = "wbnexus.json"
-# Starts the lines that tell which step of a check is running
-PROGRESS = "@progress"
+# Nexus's answers for a mod page that is hidden or removed
+MOD_NOT_FOUND = (403, 404)
 SAVE_EVERY = 30  # seconds, so that a check that gets killed keeps most results
 
 # The archive types Wrye Bash reads (bash/archives.py readExts)
@@ -144,6 +145,7 @@ class Report:
     packages: list[Package] = field(default_factory=list)  # checked
     no_mod_id: list[str] = field(default_factory=list)
     not_found: list[str] = field(default_factory=list)  # MD5 lookup found no one mod
+    mod_not_found: list[str] = field(default_factory=list)  # Nexus: 403 or 404
     not_checked: list[tuple[str, str]] = field(default_factory=list)  # name, why
 
 
@@ -235,6 +237,15 @@ def find_maybe(file_id: int, page: ModFiles) -> list[ModFile]:
             and f.version != own.version]
 
 
+class ModNotFound(Exception):
+    """Nexus answered a mod page with 403 or 404: hidden, removed or never
+    there."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _entry(pkg: Package, page: ModFiles) -> dict:
     own = next((f for f in page.files if f.file_id == pkg.file_id), None)
     data = {
@@ -244,7 +255,7 @@ def _entry(pkg: Package, page: ModFiles) -> dict:
         "category_id": own.category_id if own else 0,
         "size": os.path.getsize(pkg.path),
         "identified_by": pkg.identified_by,
-        "checked": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "checked": _now(),
     }
     if pkg.md5:
         data["md5"] = pkg.md5
@@ -260,8 +271,17 @@ def _entry(pkg: Package, page: ModFiles) -> dict:
 
 def _check_page(client: NexusClient, game: str, packages: list[Package],
                 names: set[str], results: Results) -> None:
-    """Check all packages that come from one mod page."""
-    page = client.mod_files(game, packages[0].mod_id)
+    """Check all packages that come from one mod page. If Nexus reports the
+    mod not found, notes that in their entries and raises ModNotFound."""
+    try:
+        page = client.mod_files(game, packages[0].mod_id)
+    except NexusAPIError as e:
+        if e.status not in MOD_NOT_FOUND:
+            raise
+        for pkg in packages:
+            results.put(pkg.name, {"mod_id": pkg.mod_id, "size": os.path.getsize(pkg.path),
+                                   "not_found": True, "checked": _now()})
+        raise ModNotFound(e.status) from e
     for pkg in packages:
         identify(client, game, pkg, page, results.packages.get(pkg.name))
     have = {p.file_id for p in packages if p.file_id}
@@ -280,40 +300,49 @@ def _check_page(client: NexusClient, game: str, packages: list[Package],
 
 
 def check_folder(client: NexusClient, folder: str, game: str,
-                 ids: dict[str, int] | None = None,
-                 only: list[str] | None = None,
+                 packages: list[tuple[str, int]] | None = None,
                  progress=None) -> Report:
-    """Check every archive directly in the folder. A page that fails does not
+    """Check archives directly in the folder. A page that fails does not
     stop the others; a used-up rate limit, a refused API key or a lost
     connection does.
 
-    ids: mod IDs saved by Wrye Bash, by archive name; used before the name.
-    only: check just these archives. One of them with no mod ID is then
-    looked up by its MD5 - never in a check of the whole folder.
+    packages: (archive name, mod ID or 0) of each archive to check, as Wrye
+    Bash sends them; one without a mod ID is looked up by its MD5. Without
+    packages, every archive is checked by the mod ID in its name, and one
+    without is left out - never hashed.
     progress: called as progress(done, total, name) before each step: an
     MD5 lookup or a mod page, named by its first archive."""
     report = Report()
     pages: dict[int, list[Package]] = {}
     lookups: list[Package] = []
-    names = set()
-    saved = {_name_key(n): i for n, i in (ids or {}).items()}
-    wanted = None if only is None else {_name_key(n) for n in only}
     with os.scandir(folder) as entries:
         sizes = {e.name: e.stat().st_size for e in entries if e.is_file()
                  and e.name.lower().endswith(ARCHIVE_EXTS)}
     results = Results(folder, game, sizes)
-    for name in sorted(sizes, key=str.lower):
-        path = os.path.join(folder, name)
-        names |= {_name_key(name), _name_key(strip_copy_suffix(name))}
-        if wanted is not None and _name_key(name) not in wanted:
+    names = {key for name in sizes
+             for key in (_name_key(name), _name_key(strip_copy_suffix(name)))}
+    if packages is None:
+        packages = []
+        for name in sorted(sizes, key=str.lower):
+            if mod_id := mod_id_from_name(name):
+                packages.append((name, mod_id))
+            else:
+                report.no_mod_id.append(name)
+    on_disk = {name.lower(): name for name in sizes}
+    seen = set()
+    for wanted, mod_id in packages:
+        if (name := on_disk.get(wanted.lower())) is None:
+            report.not_checked.append((wanted, "Not in Bash Installers"))
             continue
-        if mod_id := saved.get(_name_key(name)) or mod_id_from_name(name):
+        if name in seen:
+            continue
+        seen.add(name)
+        path = os.path.join(folder, name)
+        if mod_id:
             pages.setdefault(mod_id, []).append(Package(path, mod_id))
-        elif wanted is not None:
+        else:
             known = results.packages.get(name) or {}
             lookups.append(Package(path, 0, md5=known.get("md5", "")))
-        else:
-            report.no_mod_id.append(name)
     stopped = ""
 
     def attempt(work) -> str:
@@ -352,70 +381,25 @@ def check_folder(client: NexusClient, folder: str, game: str,
                 pages.setdefault(pkg.mod_id, []).append(pkg)
             else:
                 report.not_found.append(pkg.name)
-        for packages in pages.values():
-            tell(packages[0].name)
-            if why := attempt(lambda: _check_page(client, game, packages, names, results)):
-                report.not_checked += [(p.name, why) for p in packages]
+        for group in pages.values():
+            tell(group[0].name)
+            try:
+                why = attempt(lambda: _check_page(client, game, group, names, results))
+            except ModNotFound:
+                report.mod_not_found += [p.name for p in group]
             else:
-                report.packages += packages
+                if why:
+                    report.not_checked += [(p.name, why) for p in group]
+                else:
+                    report.packages += group
             results.save_if_due()
     finally:
         results.save()
     return report
 
 
-def read_ids(path: str) -> dict[str, int]:
-    """The --ids file: a JSON object of archive name -> mod ID. Entries that
-    are not a positive whole number are left out. Raises OSError or
-    ValueError if the file can't be read."""
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict):
-        raise ValueError("not a JSON object")
-    return {n: i for n, i in data.items()
-            if isinstance(i, int) and not isinstance(i, bool) and i > 0}
-
-
 # -- Command line --
-def main(args: list[str]) -> int:
-    """Returns 0 if everything was checked, 1 if not, 2 if it can't start."""
-    if sys.stdout is not None:  # None in the windowed executable
-        sys.stdout.reconfigure(errors="replace")
-    parser = argparse.ArgumentParser(
-        prog="--check-updates", description="Check a folder's archives for "
-        "newer files on Nexus and write what is found to wbnexus.json there.")
-    parser.add_argument("folder")
-    parser.add_argument("game", help="Nexus game domain, e.g. skyrimspecialedition")
-    parser.add_argument("--ids", metavar="FILE",
-                        help="JSON file: archive name -> mod ID, used before the name")
-    parser.add_argument("--only", action="append", metavar="ARCHIVE",
-                        help="check only this archive (may be repeated); "
-                             "one with no mod ID is looked up by its MD5")
-    try:
-        opts = parser.parse_args(args)
-    except SystemExit:
-        return 2
-    if not os.path.isdir(opts.folder):
-        print(f"Not a folder: {opts.folder}")
-        return 2
-    try:
-        ids = read_ids(opts.ids) if opts.ids else None
-    except (OSError, ValueError) as e:
-        print(f"Can't read the mod IDs file: {e}")
-        return 2
-    cfg = Config.load()
-    if not cfg.api_key:
-        print("No API key configured.")
-        return 2
-    def progress(done: int, total: int, name: str) -> None:
-        # One line per step, at once: Wrye Bash shows it while it waits
-        print(f"{PROGRESS} {done}/{total} {name}", flush=True)
-    try:
-        report = check_folder(NexusClient(cfg.api_key), opts.folder, opts.game,
-                              ids=ids, only=opts.only, progress=progress)
-    except OSError as e:  # can't list the folder or write the results
-        print(f"Check failed: {e}")
-        return 1
+def _print_report(report: Report) -> None:
     groups = {"update": [], "maybe": [], "current": [], "unidentified": []}
     for p in report.packages:
         if not p.file_id:
@@ -433,10 +417,118 @@ def main(args: list[str]) -> int:
             ("Not identified", groups["unidentified"]),
             ("No mod ID in the name", report.no_mod_id),
             ("Not found on Nexus by MD5", report.not_found),
+            ("Nexus reports mod not found", report.mod_not_found),
             ("Not checked", [f"{n}: {why}" for n, why in report.not_checked])):
         print(f"{title}: {len(lines)}")
         for line in lines:
             print(f"  {line}")
+
+
+def main(args: list[str]) -> int:
+    """--check-updates <folder> <game>, for people: checks every archive with
+    a mod ID in its name and prints what it found. Returns 0 if everything
+    was checked, 1 if not, 2 if it can't start."""
+    if sys.stdout is not None:  # None in the windowed executable
+        sys.stdout.reconfigure(errors="replace")
+    parser = argparse.ArgumentParser(
+        prog="--check-updates", description="Check a folder's archives for "
+        "newer files on Nexus and write what is found to wbnexus.json there.")
+    parser.add_argument("folder")
+    parser.add_argument("game", help="Nexus game domain, e.g. skyrimspecialedition")
+    try:
+        opts = parser.parse_args(args)
+    except SystemExit:
+        return 2
+    if not os.path.isdir(opts.folder):
+        print(f"Not a folder: {opts.folder}")
+        return 2
+    cfg = Config.load()
+    if not cfg.api_key:
+        print("No Nexus API key is set.")
+        return 2
+    try:
+        report = check_folder(NexusClient(cfg.api_key), opts.folder, opts.game)
+    except OSError as e:  # can't list the folder or write the results
+        print(f"Check failed: {e}")
+        return 1
+    _print_report(report)
+    return 1 if report.not_checked else 0
+
+
+def _is_mod_id(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def parse_request(data: bytes) -> tuple[str, str, list[tuple[str, int]]]:
+    """Read a --check-list request: {"folder": ..., "game": ..., "packages":
+    [{"name": archive name, "mod_id": number, 0 or left out}, ...]}. Raises
+    ValueError if it is not one."""
+    req = json.loads(data.decode("utf-8"))
+    if not isinstance(req, dict):
+        raise ValueError("not a JSON object")
+    folder, game, packages = req.get("folder"), req.get("game"), req.get("packages")
+    if not isinstance(folder, str) or not isinstance(game, str) or not game:
+        raise ValueError("folder and game must be text")
+    if not isinstance(packages, list):
+        raise ValueError("packages must be a list")
+    wanted = []
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            raise ValueError(f"bad package: {pkg!r}")
+        name, mod_id = pkg.get("name"), pkg.get("mod_id", 0)
+        if not isinstance(name, str) or not name or not _is_mod_id(mod_id):
+            raise ValueError(f"bad package: {pkg!r}")
+        wanted.append((name, mod_id))
+    return folder, game, wanted
+
+
+def report_dict(report: Report) -> dict:
+    """The report as --check-list sends it: archive names by outcome."""
+    return {
+        "checked": [p.name for p in report.packages if p.file_id],
+        "unidentified": [p.name for p in report.packages if not p.file_id],
+        "no_md5_match": report.not_found,
+        "mod_not_found": report.mod_not_found,
+        "no_mod_id": report.no_mod_id,
+        "not_checked": [[n, why] for n, why in report.not_checked],
+    }
+
+
+def main_list() -> int:
+    """--check-list, for Wrye Bash: reads a request (parse_request) on
+    standard input, checks the packages it lists and answers with one JSON
+    object per line on standard output - {"type": "progress", "done",
+    "total", "name"} before each step, then {"type": "result", ...} with
+    report_dict, or {"type": "error", "message"} if it can't. Returns 0 if
+    everything was checked, 1 if not, 2 if it can't start."""
+    out = sys.stdout
+    if out is None or sys.stdin is None:  # the windowed executable, run without pipes
+        return 2
+
+    def send(**msg) -> None:
+        out.write(json.dumps(msg) + "\n")  # ASCII only: read the same in any encoding
+        out.flush()
+
+    def fail(message: str, code: int = 2) -> int:
+        send(type="error", message=message)
+        return code
+    try:
+        folder, game, packages = parse_request(sys.stdin.buffer.read())
+    except ValueError as e:
+        return fail(f"Bad request: {e}")
+    if not os.path.isdir(folder):
+        return fail(f"Not a folder: {folder}")
+    cfg = Config.load()
+    if not cfg.api_key:
+        return fail("No Nexus API key is set.")
+    try:
+        report = check_folder(
+            NexusClient(cfg.api_key), folder, game, packages,
+            progress=lambda done, total, name: send(
+                type="progress", done=done, total=total, name=name))
+    except OSError as e:  # can't list the folder or write the results
+        return fail(f"Check failed: {e}", 1)
+    send(type="result", **report_dict(report))
     return 1 if report.not_checked else 0
 
 

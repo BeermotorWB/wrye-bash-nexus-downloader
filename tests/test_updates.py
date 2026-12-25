@@ -1,8 +1,10 @@
 """Update check: identifying packages, update chains, question marks, the
 results file. All names and IDs are made up."""
 import hashlib
+import io
 import json
 import os
+import sys
 
 import pytest
 
@@ -241,7 +243,7 @@ def test_results_survive_an_interrupted_check(check, tmp_path, monkeypatch):
 def test_failed_page_does_not_stop_the_rest(check):
     other = "Other Mod-222-1-0-1600000001.7z"
     page = {"files": [mod_file(5, other, "1.0")], "file_updates": []}
-    report, _ = check({111: 403, 222: page}, [V1, other, "No ID.7z"])
+    report, _ = check({111: 500, 222: page}, [V1, other, "No ID.7z"])
     assert [n for n, _ in report.not_checked] == [V1]
     assert [p.name for p in report.packages] == [other]
     assert report.no_mod_id == ["No ID.7z"]
@@ -254,65 +256,86 @@ def test_rate_limit_stops_the_check(check):
     assert len(srv.requests) == 1
 
 
-# -- Saved mod IDs (--ids) and single archives (--only) --
+@pytest.mark.parametrize("status", [403, 404])
+def test_mod_not_found_is_reported_apart(check, tmp_path, status):
+    other = "Other Mod-222-1-0-1600000001.7z"
+    page = {"files": [mod_file(5, other, "1.0")], "file_updates": []}
+    report, _ = check({111: status, 222: page}, [V1, other])
+    assert report.mod_not_found == [V1]
+    assert report.not_checked == []
+    assert [p.name for p in report.packages] == [other]
+    data = meta(tmp_path, V1)
+    assert (data["mod_id"], data["not_found"]) == (111, True)
+
+
+def test_mod_not_found_drops_an_old_update(check, tmp_path):
+    page = {"files": [mod_file(1, V1, "1.0"), mod_file(2, V2, "2.0")],
+            "file_updates": [replaced(1, V1, 2, V2)]}
+    check({111: page}, [V1])
+    assert "update" in meta(tmp_path, V1)
+    check({111: 404}, [V1])
+    assert "update" not in meta(tmp_path, V1)
+
+
+# -- Lists of packages (--check-list) --
 def md5_paths(srv):
     return [r.path for r in srv.requests if "md5_search" in r.path]
 
 
-def test_saved_id_comes_before_the_name(check, tmp_path):
-    # V1's name says 111; Wrye Bash saved 222 for it
+def test_listed_mod_id_comes_before_the_name(check, tmp_path):
+    # V1's name says 111; Wrye Bash knows 222 for it
     page = {"files": [mod_file(5, V1, "1.0")], "file_updates": []}
-    report, srv = check({222: page}, [V1], ids={V1: 222})
+    report, srv = check({222: page}, [V1], packages=[(V1, 222)])
     assert meta(tmp_path, V1)["mod_id"] == 222
     assert [r.path.split("/")[5] for r in srv.requests] == ["222"]
 
 
-def test_saved_id_for_a_name_without_one(check, tmp_path):
+def test_listed_name_ignores_case(check, tmp_path):
     name = "Some Mod.7z"
     page = {"files": [mod_file(5, name, "1.0")], "file_updates": []}
-    report, _ = check({111: page}, [name], ids={"some mod.7z": 111})
-    assert report.no_mod_id == []
+    report, _ = check({111: page}, [name], packages=[("some mod.7z", 111)])
+    assert [p.name for p in report.packages] == [name]
     assert meta(tmp_path, name)["file_id"] == 5
 
 
-def test_only_checks_the_named_archives(check, tmp_path):
+def test_checks_only_the_listed_archives(check, tmp_path):
     other = "Other Mod-222-1-0-1600000001.7z"
     page = {"files": [mod_file(1, V1, "1.0")], "file_updates": []}
-    report, srv = check({111: page}, [V1, other], only=[V1])
+    report, srv = check({111: page}, [V1, other], packages=[(V1, 111)])
     assert [p.name for p in report.packages] == [V1]
     assert set(results(tmp_path)["packages"]) == {V1}
     assert len(srv.requests) == 1
 
 
-def test_only_keeps_what_others_had(check, tmp_path):
+def test_list_keeps_what_others_had(check, tmp_path):
     other = "Other Mod-222-1-0-1600000001.7z"
     pages = {111: {"files": [mod_file(1, V1, "1.0")], "file_updates": []},
              222: {"files": [mod_file(5, other, "1.0")], "file_updates": []}}
     check(pages, [V1, other])
-    check(pages, [V1, other], only=[other])
+    check(pages, [V1, other], packages=[(other, 222)])
     assert set(results(tmp_path)["packages"]) == {V1, other}
 
 
-def test_only_finds_the_mod_id_by_md5(check, tmp_path):
+def test_listed_without_mod_id_is_found_by_md5(check, tmp_path):
     name = "Renamed.7z"
     md5 = hashlib.md5(name.encode()).hexdigest()
     page = {"files": [mod_file(1, V1, "1.0")], "file_updates": []}
-    report, srv = check({111: page}, [name], {md5: [(111, 1)]}, only=[name])
+    report, srv = check({111: page}, [name], {md5: [(111, 1)]}, packages=[(name, 0)])
     data = meta(tmp_path, name)
     assert (data["mod_id"], data["file_id"], data["identified_by"]) == (111, 1, "md5")
     assert len(md5_paths(srv)) == 1  # not searched again to find the file
 
 
-def test_only_md5_of_two_mods_is_not_guessed(check, tmp_path):
+def test_md5_of_two_mods_is_not_guessed(check, tmp_path):
     name = "Renamed.7z"
     md5 = hashlib.md5(name.encode()).hexdigest()
-    report, _ = check({}, [name], {md5: [(111, 1), (222, 3)]}, only=[name])
+    report, _ = check({}, [name], {md5: [(111, 1), (222, 3)]}, packages=[(name, 0)])
     assert report.not_found == [name]
     assert not (tmp_path / updates.RESULTS_NAME).exists()
 
 
-def test_only_md5_not_on_nexus(check, tmp_path):
-    report, _ = check({}, ["Renamed.7z"], only=["Renamed.7z"])
+def test_md5_not_on_nexus(check, tmp_path):
+    report, _ = check({}, ["Renamed.7z"], packages=[("Renamed.7z", 0)])
     assert report.not_found == ["Renamed.7z"]
 
 
@@ -330,9 +353,21 @@ def test_progress_counts_md5_lookups(check):
     md5 = hashlib.md5(name.encode()).hexdigest()
     page = {"files": [mod_file(1, V1, "1.0")], "file_updates": []}
     told = []
-    check({111: page}, [name], {md5: [(111, 1)]}, only=[name],
+    check({111: page}, [name], {md5: [(111, 1)]}, packages=[(name, 0)],
           progress=lambda *a: told.append(a))
     assert told == [(1, 1, name), (2, 2, name)]
+
+
+def test_listed_archive_not_in_the_folder(check):
+    report, srv = check({}, [V1], packages=[("Gone.7z", 111)])
+    assert report.not_checked == [("Gone.7z", "Not in Bash Installers")]
+    assert srv.requests == []
+
+
+def test_listed_twice_is_checked_once(check):
+    page = {"files": [mod_file(1, V1, "1.0")], "file_updates": []}
+    report, _ = check({111: page}, [V1], packages=[(V1, 111), (V1, 111)])
+    assert [p.name for p in report.packages] == [V1]
 
 
 def test_whole_folder_check_never_hashes_names_without_id(check, monkeypatch):
@@ -342,20 +377,68 @@ def test_whole_folder_check_never_hashes_names_without_id(check, monkeypatch):
     assert srv.requests == []
 
 
-@pytest.mark.parametrize("content, want", [
-    ('{"a.7z": 1, "b.7z": 0, "c.7z": "2", "d.7z": true, "e.7z": 3.5}', {"a.7z": 1}),
-    ('{}', {}),
+def request(**kwargs):
+    req = {"folder": "C:/x", "game": GAME, "packages": []}
+    req.update(kwargs)
+    return json.dumps(req).encode()
+
+
+def test_parse_request():
+    data = request(packages=[{"name": V1, "mod_id": 111}, {"name": "Renamed.7z"},
+                             {"name": "Zero.7z", "mod_id": 0}])
+    assert updates.parse_request(data) == ("C:/x", GAME, [
+        (V1, 111), ("Renamed.7z", 0), ("Zero.7z", 0)])
+
+
+@pytest.mark.parametrize("data", [
+    b"not json", b"[1, 2]", b"\xff\xfe",
+    request(game=""), request(folder=3), request(packages={}),
+    request(packages=["A.7z"]), request(packages=[{"mod_id": 1}]),
+    request(packages=[{"name": "A.7z", "mod_id": -1}]),
+    request(packages=[{"name": "A.7z", "mod_id": "1"}]),
+    request(packages=[{"name": "A.7z", "mod_id": True}]),
 ])
-def test_read_ids(tmp_path, content, want):
-    (path := tmp_path / "ids.json").write_text(content, encoding="utf-8")
-    assert updates.read_ids(str(path)) == want
-
-
-@pytest.mark.parametrize("content", ["not json", "[1, 2]"])
-def test_read_ids_refuses_a_bad_file(tmp_path, content):
-    (path := tmp_path / "ids.json").write_text(content, encoding="utf-8")
+def test_parse_request_refuses_a_bad_one(data):
     with pytest.raises(ValueError):
-        updates.read_ids(str(path))
+        updates.parse_request(data)
+
+
+@pytest.fixture
+def run_list(http_server, tmp_path, monkeypatch, capsys):
+    """run_list(request bytes, pages) -> (exit code, messages sent)."""
+    def run(data, pages=None):
+        def handler(req):
+            page = (pages or {})[int(req.path.removesuffix(".json").split("/")[5])]
+            reply(req, body=json.dumps(page).encode())
+        _srv, url = http_server(handler)
+        monkeypatch.setattr(updates.Config, "load", lambda: type("C", (), {"api_key": "k"})())
+        monkeypatch.setattr(updates, "NexusClient", lambda key: client_for(url))
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+        code = updates.main_list()
+        return code, [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    return run
+
+
+def test_main_list_checks_and_answers_in_json(run_list, tmp_path):
+    (tmp_path / V1).write_bytes(b"x")
+    page = {"files": [mod_file(1, V1, "1.0")], "file_updates": []}
+    code, sent = run_list(request(folder=str(tmp_path), packages=[
+        {"name": V1, "mod_id": 111}, {"name": "Gone.7z", "mod_id": 222}]), {111: page})
+    assert code == 1  # Gone.7z was not checked
+    assert sent[0] == {"type": "progress", "done": 1, "total": 1, "name": V1}
+    assert sent[-1] == {"type": "result", "checked": [V1], "unidentified": [],
+                        "no_md5_match": [], "mod_not_found": [], "no_mod_id": [],
+                        "not_checked": [["Gone.7z", "Not in Bash Installers"]]}
+
+
+@pytest.mark.parametrize("data, says", [
+    (b"not json", "Bad request"),
+    (request(folder="C:/no such folder wb"), "Not a folder"),
+])
+def test_main_list_cannot_start(run_list, data, says):
+    code, sent = run_list(data)
+    assert code == 2
+    assert sent[0]["type"] == "error" and sent[0]["message"].startswith(says)
 
 
 @pytest.mark.parametrize("args", [[], ["only-one"], ["no such folder", GAME],

@@ -80,7 +80,7 @@ The tests use a local HTTP server and never contact Nexus. The release workflow 
 "Wrye Bash Nexus Downloader.exe" "modl://skyrimspecialedition/?url=https://..."
 ```
 
-When launched without arguments, the app opens the main GUI window. It runs as one instance per install folder — subsequent launches of the same copy with an NXM link or a download request forward it to the running instance through a named pipe. Copies in different folders (for example one Wrye Bash per game install) each have their own window, settings and download folder, and never forward to each other. The pipe refuses connections from other computers and takes only one line at a time, an `nxm://` or `modl://` link or a JSON download request; the app opens no network port.
+When launched without arguments, the app opens the main GUI window. It runs as one instance per install folder — subsequent launches of the same copy with an NXM link or a download request forward it to the running instance through a socket on `127.0.0.1`. Copies in different folders (for example one Wrye Bash per game install) each have their own window, settings and download folder, and never forward to each other. The socket takes connections from this computer only, on a port the system picks; the port and a random key are kept in `%LOCALAPPDATA%\Wrye Bash Nexus Downloader` (on Linux, `$XDG_RUNTIME_DIR`), which only your account can read. Both ends prove that they hold the key before anything is sent, so other accounts, web pages and any program that takes the port can neither send a link nor receive one. A connection carries one line: an `nxm://` or `modl://` link or a JSON download request.
 
 ## Config
 

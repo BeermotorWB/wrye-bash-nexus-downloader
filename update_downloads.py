@@ -3,8 +3,8 @@ Installers folder, saved straight into that folder.
 
 Wrye Bash runs --download-list with the request as JSON on standard input
 and does not wait. The copy it starts becomes the window, or passes the
-request to the copy that already is one, over the single-instance pipe, as
-one line of JSON. Downloading without the website's key needs a Nexus
+request to the copy that already is one, over the single-instance socket,
+as one line of JSON. Downloading without the website's key needs a Nexus
 Premium account.
 
 A package whose file was marked as replaced by several comes as a Choice:
@@ -48,7 +48,7 @@ class DownloadRequest:
     files: tuple[tuple[int, int] | Choice, ...]  # (mod ID, file ID) or a Choice, each once
 
     def line(self) -> str:
-        """The request as one line of JSON, as the pipe carries it."""
+        """The request as one line of JSON, as the socket carries it."""
         def item(f) -> dict:
             if isinstance(f, Choice):
                 return {"mod_id": f.mod_id, "package": f.package, "choices": [

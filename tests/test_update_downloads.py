@@ -186,7 +186,7 @@ def test_request_without_api_key(window):
 def popup(window, monkeypatch):
     """The choice pop-up: answers with window.answer, checks the queue is
     held while it is up."""
-    window.asked, window.answer = [], "skip"
+    window.asked, window.answer = [], []
     holds = []
     monkeypatch.setattr(window.api._dl_mgr, "hold", lambda: holds.append("hold"))
     monkeypatch.setattr(window.api._dl_mgr, "release", lambda: holds.append("release"))
@@ -207,8 +207,10 @@ def _choice_req(folder):
 
 
 @pytest.mark.parametrize("answer, want", [
-    (22, [11, 22, 12]), ("all", [11, 21, 22, 12]), ("skip", [11, 12]),
-    (99, [11, 12]), (True, [11, 12]),  # not one of its files: Skip
+    ([22], [11, 22, 12]), ([22, 21], [11, 21, 22, 12]), ([], [11, 12]),
+    # not its files, or not a list of file IDs: nothing of the choice
+    ([99], [11, 12]), ([True], [11, 12]), (22, [11, 12]), ("all", [11, 12]),
+    (None, [11, 12]), ([21, 99], [11, 21, 12]),
 ])
 def test_choice(popup, answer, want):
     popup.answer = answer

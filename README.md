@@ -64,8 +64,8 @@ The tests use a local HTTP server and never contact Nexus. The release workflow 
 # A package whose file was marked as replaced by more than one comes as
 #   {"mod_id": 1234, "package": "Some Mod.7z", "choices":
 #    [{"file_id": 5679, "file_name": "...", "version": "..."}, ...]}
-# and the queue stops while a pop-up asks which to download: one of them,
-# "Download all matching" or "Skip".
+# and the queue stops while the Select Files pop-up asks which to download:
+# Download gets the checked files, Skip none.
 # If the window is already open, the request goes to it and this copy exits
 "Wrye Bash Nexus Downloader.exe" --download-list < request.json
 

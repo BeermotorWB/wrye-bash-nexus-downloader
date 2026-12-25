@@ -65,8 +65,9 @@ window.onRemove = (id) => api().remove(id);
 window.onDownloadsUpdated = renderDownloads;
 window.onError = (msg) => alert(msg);
 
-// -- Choice pop-up: a package with more than one update. The queue is
-// stopped until it is answered; closing it (Escape) is Skip. --
+// -- Choice pop-up: a package with more than one newer file. The queue is
+// stopped until it is answered; Download sends the checked files, Skip
+// (or Escape) none. --
 const choiceOverlay = document.getElementById('choice-overlay');
 let choiceId = null;
 function answerChoice(answer) {
@@ -78,20 +79,35 @@ function answerChoice(answer) {
 }
 window.onChooseUpdate = (ask) => {
     choiceId = ask.id;
-    document.getElementById('choice-text').textContent =
-        `${ask.package} has more than one update on Nexus. Which do you want to download?`;
+    document.getElementById('choice-text').textContent = `Newer files for ${ask.package}:`;
     document.getElementById('choice-options').replaceChildren(...ask.options.map(o => {
-        const b = document.createElement('button');
-        b.textContent = o.version ? `${o.file_name} (version ${o.version})` : o.file_name;
-        b.addEventListener('click', () => answerChoice(o.file_id));
-        return b;
+        const label = document.createElement('label');
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.dataset.fileId = String(o.file_id);
+        box.addEventListener('change', updateChoiceDownload);
+        const text = document.createElement('span');
+        text.textContent = o.version ? `${o.file_name} (version ${o.version})` : o.file_name;
+        label.append(box, text);
+        return label;
     }));
+    updateChoiceDownload();
     choiceOverlay.classList.remove('hidden');
 };
-document.getElementById('btn-choice-all').addEventListener('click', () => answerChoice('all'));
-document.getElementById('btn-choice-skip').addEventListener('click', () => answerChoice('skip'));
+function checkedChoices() {
+    return [...document.querySelectorAll('#choice-options input:checked')]
+        .map(box => Number(box.dataset.fileId));
+}
+function updateChoiceDownload() {
+    document.getElementById('btn-choice-download').disabled = checkedChoices().length === 0;
+}
+document.getElementById('btn-choice-download').addEventListener('click', () => {
+    const ids = checkedChoices();
+    if (ids.length) answerChoice(ids);
+});
+document.getElementById('btn-choice-skip').addEventListener('click', () => answerChoice([]));
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && choiceId !== null) answerChoice('skip');
+    if (e.key === 'Escape' && choiceId !== null) answerChoice([]);
 });
 
 // -- Context Menu --

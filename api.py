@@ -147,7 +147,8 @@ class Api:
         self._dl_mgr.clear_completed()
 
     def answer_choice(self, id: str, answer):
-        """The user's answer to a choice pop-up: a file ID, "all" or "skip"."""
+        """The user's answer to a choice pop-up: the checked file IDs, none
+        for Skip."""
         with self._lock:
             waiting = self._answers.get(id)
         if waiting is not None:
@@ -427,11 +428,11 @@ class Api:
         """Ask which of a package's updates to download, in a pop-up over the
         window, which comes to the front. The queue stops until the user
         answers: nothing downloads and nothing is asked of Nexus. Returns
-        the file IDs picked: one, all of them, or none for Skip."""
+        the file IDs checked, in the pop-up's order; none for Skip."""
         with self._choice_lock:
             self._show_and_focus()
             id = self._new_id("choice-")
-            waiting = [threading.Event(), "skip"]
+            waiting = [threading.Event(), []]
             with self._lock:
                 self._answers[id] = waiting
             self._dl_mgr.hold()
@@ -443,11 +444,11 @@ class Api:
                     self._answers.pop(id, None)
                 self._dl_mgr.release()
         answer = waiting[1]
-        if answer == "all":
-            return list(choice.file_ids())
-        if answer in choice.file_ids() and not isinstance(answer, bool):
-            return [answer]
-        return []
+        if not isinstance(answer, list):
+            return []
+        checked = {a for a in answer
+                   if isinstance(a, int) and not isinstance(a, bool)}
+        return [i for i in choice.file_ids() if i in checked]
 
     def _add_update(self, id: str, url: str, folder: str, name: str, size: int):
         """Queue a download into folder, unless the file is there already

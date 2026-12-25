@@ -159,6 +159,64 @@ def test_old_file_on_one_way_is_not_a_choice(check, tmp_path):
     assert meta(tmp_path, V1)["update"]["file_id"] == 3
 
 
+V4 = "Example Mod 111 4.0 2026-09-01T10-00Z abc125.7z"
+
+
+@pytest.mark.parametrize("category", [2, 3, 5])
+def test_history_ending_outside_main_offers_the_main_file(check, tmp_path,
+                                                          category):
+    """The history ends at a variant outside main; the line goes on in a main
+    file it never reaches, uploaded later: the user picks."""
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(2, V2, "2.0", 4),
+                      mod_file(3, V3B, "3.0", category), mod_file(5, V4, "4.0")],
+            "file_updates": [replaced(1, V1, 2, V2), replaced(2, V2, 3, V3B)]}
+    check({111: page}, [V1])
+    data = meta(tmp_path, V1)
+    assert "update" not in data and "maybe" not in data
+    assert data["choices"] == [{"file_id": 3, "file_name": V3B, "version": "3.0"},
+                               {"file_id": 5, "file_name": V4, "version": "4.0"}]
+
+
+def test_main_file_older_than_the_end_is_not_a_choice(check, tmp_path):
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(2, V4, "4.0", 1, 5),
+                      mod_file(3, V3B, "3.0", 5, 10)],
+            "file_updates": [replaced(1, V1, 3, V3B)]}
+    check({111: page}, [V1])
+    data = meta(tmp_path, V1)
+    assert data["update"]["file_id"] == 3 and "choices" not in data
+
+
+def test_history_ending_in_main_is_trusted(check, tmp_path):
+    """Another main file uploaded later does not question a history that
+    ends in main."""
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(3, V3, "3.0"),
+                      mod_file(5, V4, "4.0")],
+            "file_updates": [replaced(1, V1, 3, V3)]}
+    check({111: page}, [V1])
+    data = meta(tmp_path, V1)
+    assert data["update"]["file_id"] == 3 and "choices" not in data
+
+
+def test_main_file_the_history_passed_is_not_a_choice(check, tmp_path):
+    """A main file the history leads through, to a later file outside main,
+    was replaced by it."""
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(2, V2, "2.0", 1),
+                      mod_file(3, V3B, "3.0", 5)],
+            "file_updates": [replaced(1, V1, 2, V2), replaced(2, V2, 3, V3B)]}
+    check({111: page}, [V1])
+    data = meta(tmp_path, V1)
+    assert data["update"]["file_id"] == 3 and "choices" not in data
+
+
+def test_main_file_past_the_history_already_in_folder(check, tmp_path):
+    page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(3, V3B, "3.0", 5),
+                      mod_file(5, V4, "4.0")],
+            "file_updates": [replaced(1, V1, 3, V3B)]}
+    check({111: page}, [V1, V4])
+    data = meta(tmp_path, V1)
+    assert "update" not in data and "choices" not in data
+
+
 def test_choice_already_in_folder(check, tmp_path):
     page = {"files": [mod_file(1, V1, "1.0", 4), mod_file(3, V3, "3.0"),
                       mod_file(4, V3B, "3.0")],

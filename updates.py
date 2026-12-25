@@ -203,9 +203,12 @@ def _mod_id_by_md5(client: NexusClient, game: str, pkg: Package) -> None:
 def find_updates(file_id: int, page: ModFiles) -> list[ModFile]:
     """The files that replace this one: the last file that can still be
     downloaded on each way the update history leads from it. More than one
-    when the author marked a file as replaced by several - the user picks
-    then, nothing is guessed. A file that is itself old may also lead to
-    another old one, as in MO2. Oldest upload first."""
+    when the author marked a file as replaced by several, or when the
+    history ends outside main while the page has a main file the history
+    never reaches, uploaded after that end: the history broke off, so that
+    main file is a choice too. The user picks then, nothing is guessed. A
+    file that is itself old may also lead to another old one, as in MO2.
+    Oldest upload first."""
     after: dict[int, set[int]] = {}
     for u in page.updates:
         after.setdefault(u.old_file_id, set()).add(u.new_file_id)
@@ -232,6 +235,12 @@ def find_updates(file_id: int, page: ModFiles) -> list[ModFile]:
             ends = [max(fit, key=lambda f: (f.uploaded, f.file_id))]
         return sorted(ends, key=lambda f: (f.uploaded, f.file_id))
     if ends := last(lambda f: f.category_id in ACTIVE):
+        if off_main := [f for f in ends if f.category_id != MAIN]:
+            since = min(f.uploaded for f in off_main)
+            ends += [f for f in page.files if f.category_id == MAIN
+                     and f.file_id != file_id and f.file_id not in later
+                     and f.uploaded > since]
+            ends.sort(key=lambda f: (f.uploaded, f.file_id))
         return ends
     own = by_id.get(file_id)
     if own is None or own.category_id not in ACTIVE:

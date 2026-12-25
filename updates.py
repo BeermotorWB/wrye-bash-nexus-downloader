@@ -134,6 +134,7 @@ class Package:
     md5: str = ""
     updates: list[ModFile] = field(default_factory=list)  # several: the user picks
     maybe: list[ModFile] = field(default_factory=list)
+    has_update: bool = False  # one of its updates is in the folder already
 
     @property
     def name(self) -> str:
@@ -319,8 +320,9 @@ def _check_page(client: NexusClient, game: str, packages: list[Package],
         pkg.updates = find_updates(pkg.file_id, page)
         if not pkg.updates:
             pkg.maybe = [f for f in find_maybe(pkg.file_id, page) if not present(f)]
-        elif any(map(present, pkg.updates)):  # already has one of them
-            pkg.updates = []
+        else:  # saved even if one is here already: Download Update may
+            # get it again; Wrye Bash shows no arrow then
+            pkg.has_update = any(map(present, pkg.updates))
         results.put(pkg.name, _entry(pkg, page))
 
 
@@ -429,7 +431,7 @@ def _print_report(report: Report) -> None:
     for p in report.packages:
         if not p.file_id:
             groups["unidentified"].append(p.name)
-        elif p.updates:
+        elif p.updates and not p.has_update:
             groups["update" if len(p.updates) == 1 else "choices"].append(
                 "\n      -> ".join([p.name, *(f.file_name for f in p.updates)]))
         elif p.maybe:

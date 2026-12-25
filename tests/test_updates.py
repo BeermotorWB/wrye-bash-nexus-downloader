@@ -111,8 +111,11 @@ def test_file_only_in_update_history(check):
 def test_update_already_in_folder(check, tmp_path):
     page = {"files": [mod_file(1, V1, "1.0"), mod_file(2, V2, "2.0")],
             "file_updates": [replaced(1, V1, 2, V2)]}
-    _, srv = check({111: page}, [V1, V2])
-    assert "update" not in meta(tmp_path, V1) and "maybe" not in meta(tmp_path, V1)
+    report, srv = check({111: page}, [V1, V2])
+    # still saved, for Download Update; Wrye Bash shows no arrow for it
+    assert meta(tmp_path, V1)["update"]["file_id"] == 2
+    assert "maybe" not in meta(tmp_path, V1)
+    assert [p.has_update for p in report.packages if p.name == V1] == [True]
     assert len(srv.requests) == 1  # one call per mod page
 
 
@@ -213,8 +216,7 @@ def test_main_file_past_the_history_already_in_folder(check, tmp_path):
                       mod_file(5, V4, "4.0")],
             "file_updates": [replaced(1, V1, 3, V3B)]}
     check({111: page}, [V1, V4])
-    data = meta(tmp_path, V1)
-    assert "update" not in data and "choices" not in data
+    assert [c["file_id"] for c in meta(tmp_path, V1)["choices"]] == [3, 5]
 
 
 def test_choice_already_in_folder(check, tmp_path):
@@ -222,7 +224,8 @@ def test_choice_already_in_folder(check, tmp_path):
                       mod_file(4, V3B, "3.0")],
             "file_updates": [replaced(1, V1, 3, V3), replaced(1, V1, 4, V3B)]}
     check({111: page}, [V1, V3B])
-    assert not {"update", "choices", "maybe"} & set(meta(tmp_path, V1))
+    data = meta(tmp_path, V1)
+    assert [c["file_id"] for c in data["choices"]] == [3, 4] and "maybe" not in data
 
 
 def test_two_lines_that_replace_each_other(check, tmp_path):

@@ -2,6 +2,7 @@
 import os
 import sys
 import threading
+from pathlib import Path
 
 import webview
 
@@ -15,6 +16,13 @@ def get_frontend_dir() -> str:
     if getattr(sys, "frozen", False):
         return os.path.join(sys._MEIPASS, "frontend")
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend")
+
+
+def get_frontend_url() -> str:
+    """The page as a file:// URL. Given a plain path, pywebview serves the
+    folder through an HTTP server of its own on a local port; WebView2 opens
+    a file:// URL itself, so no port is opened."""
+    return Path(get_frontend_dir(), "index.html").as_uri()
 
 
 def main():
@@ -114,10 +122,9 @@ def main():
                 api.handle_nxm_url(link_url)
 
     # Create window
-    frontend_dir = get_frontend_dir()
     window = webview.create_window(
         title="Wrye Bash Nexus Downloader",
-        url=os.path.join(frontend_dir, "index.html"),
+        url=get_frontend_url(),
         js_api=api,
         width=800,
         height=500,

@@ -16,25 +16,61 @@ function renderDownloads(downloads) {
     }
     downloadList.classList.remove('hidden');
     emptyState.classList.add('hidden');
+    downloadList.replaceChildren(...downloads.map(downloadRow));
+}
 
-    downloadList.innerHTML = downloads.map(dl => `
-        <div class="dl-item" data-id="${dl.id}">
-            <div class="row-top">
-                <span class="filename" title="${dl.fileName}">${dl.fileName}</span>
-                <span class="meta">${dl.size}</span>
-            </div>
-            <div class="progress-bar"><div class="fill" style="width:${dl.percent}%"></div></div>
-            <div class="row-bottom">
-                <span class="status ${dl.status.toLowerCase()}">${dl.status === 'Waiting' ? 'Waiting for Nexus…' : dl.status}${dl.status === 'Skipped' ? ' \u00b7 already in folder' : ''}${dl.status === 'Downloading' ? ' \u00b7 ' + dl.speed + ' \u00b7 ' + dl.percent + '%' : ''}${dl.error ? ' \u00b7 ' + dl.error : ''}</span>
-                <div class="actions">
-                    ${dl.status === 'Downloading' ? '<button onclick="onPause(\'' + dl.id + '\')">Pause</button>' : ''}
-                    ${dl.status === 'Paused' ? '<button onclick="onResume(\'' + dl.id + '\')">Resume</button>' : ''}
-                    ${dl.status === 'Downloading' || dl.status === 'Paused' || dl.status === 'Queued' || dl.status === 'Waiting' ? '<button onclick="onCancel(\'' + dl.id + '\')">Cancel</button>' : ''}
-                    ${dl.status === 'Done' || dl.status === 'Error' || dl.status === 'Cancelled' || dl.status === 'Skipped' ? '<button onclick="onRemove(\'' + dl.id + '\')">Remove</button>' : ''}
-                </div>
-            </div>
-        </div>
-    `).join('');
+// Rows are built as elements and every name is set as text, never parsed
+// as HTML: file names, collection mod names and error messages come from
+// Nexus and collection authors, and script in them would run with the
+// window's whole API.
+function el(tag, className, text) {
+    const e = document.createElement(tag);
+    if (className) e.className = className;
+    if (text !== undefined) e.textContent = text;
+    return e;
+}
+
+function statusText(dl) {
+    let text = dl.status === 'Waiting' ? 'Waiting for Nexus…' : dl.status;
+    if (dl.status === 'Skipped') text += ' \u00b7 already in folder';
+    if (dl.status === 'Downloading') text += ' \u00b7 ' + dl.speed + ' \u00b7 ' + dl.percent + '%';
+    if (dl.error) text += ' \u00b7 ' + dl.error;
+    return text;
+}
+
+function actionButton(label, onClick) {
+    const button = el('button', '', label);
+    button.addEventListener('click', onClick);
+    return button;
+}
+
+function downloadRow(dl) {
+    const s = dl.status;
+    const row = el('div', 'dl-item');
+    row.dataset.id = dl.id;
+
+    const top = el('div', 'row-top');
+    const name = el('span', 'filename', dl.fileName);
+    name.title = dl.fileName;
+    top.append(name, el('span', 'meta', dl.size));
+
+    const bar = el('div', 'progress-bar');
+    const fill = el('div', 'fill');
+    fill.style.width = `${Number(dl.percent) || 0}%`;
+    bar.append(fill);
+
+    const actions = el('div', 'actions');
+    if (s === 'Downloading') actions.append(actionButton('Pause', () => api().pause(dl.id)));
+    if (s === 'Paused') actions.append(actionButton('Resume', () => api().resume(dl.id)));
+    if (['Downloading', 'Paused', 'Queued', 'Waiting'].includes(s))
+        actions.append(actionButton('Cancel', () => api().cancel(dl.id)));
+    if (['Done', 'Error', 'Cancelled', 'Skipped'].includes(s))
+        actions.append(actionButton('Remove', () => api().remove(dl.id)));
+    const bottom = el('div', 'row-bottom');
+    bottom.append(el('span', 'status ' + s.toLowerCase(), statusText(dl)), actions);
+
+    row.append(top, bar, bottom);
+    return row;
 }
 
 // -- Notice: short, non-blocking confirmation under the header --
@@ -55,11 +91,6 @@ async function cancelAllQueued() {
     showNotice(n === 0 ? 'Nothing was queued.'
         : `Cancelled ${n} queued download${n === 1 ? '' : 's'}.`);
 }
-
-window.onPause = (id) => api().pause(id);
-window.onResume = (id) => api().resume(id);
-window.onCancel = (id) => api().cancel(id);
-window.onRemove = (id) => api().remove(id);
 
 // -- Backend push handlers --
 window.onDownloadsUpdated = renderDownloads;

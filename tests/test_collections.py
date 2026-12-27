@@ -1,5 +1,7 @@
 """Collection pieces: link parsing, already-downloaded detection, cancelling
 unqueued mods, and stopping at the first 403 (Premium needed)."""
+from types import SimpleNamespace
+
 import pytest
 
 import api as api_module
@@ -99,3 +101,41 @@ def test_collection_continues_past_other_errors(http_server, tmp_path, monkeypat
     a._queue_collection_mods(client, rev, {}, run)
     assert len(srv.requests) == 3
     assert len(errors) == 3 and all("Failed to get download link" in e for e in errors)
+
+
+class FakeCollectionClient:
+    """Gives a link for every mod but those in no_link."""
+
+    def __init__(self, no_link=()):
+        self.no_link = set(no_link)
+
+    def generate_download_link(self, domain, mod_id, file_id):
+        if file_id in self.no_link:
+            return []
+        return [SimpleNamespace(uri=f"https://cdn.example/{file_id}")]
+
+    def file_details(self, domain, mod_id, file_id):
+        return SimpleNamespace(file_name=f"Mod {file_id}.7z", uid=file_id, size_in_bytes=1)
+
+
+def test_meter_counts_collection_mods_once(tmp_path, monkeypatch):
+    """A mod is pending until its row comes; one with no link leaves the
+    total."""
+    a, _ = make_api(tmp_path, monkeypatch)
+    run = CollectionRun(dest_dir=str(tmp_path), todo=pending(4))
+    a._runs[id(run)] = run
+    seen = []
+    monkeypatch.setattr(a._dl_mgr, "add", lambda id, *args: seen.append((id, a._pending())))
+    rev = RevisionInfo(1, 2, "", "Example Collection", "example", "examplegame")
+    a._queue_collection_mods(FakeCollectionClient(no_link={201}), rev, {}, run)
+    assert seen == [("200", 3), ("202", 1), ("203", 0)]
+    assert a._pending() == 0
+
+
+def test_cancelled_collection_has_nothing_pending(tmp_path, monkeypatch):
+    a, _ = make_api(tmp_path, monkeypatch)
+    run = CollectionRun(dest_dir=str(tmp_path), todo=pending(5), next=2)
+    a._runs[id(run)] = run
+    assert a._pending() == 3
+    a.cancel_all_queued()
+    assert a._pending() == 0

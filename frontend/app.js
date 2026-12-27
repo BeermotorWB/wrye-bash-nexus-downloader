@@ -92,8 +92,25 @@ async function cancelAllQueued() {
         : `Cancelled ${n} queued download${n === 1 ? '' : 's'}.`);
 }
 
+// -- Meter beside the title: "Downloading N of Z", "Downloaded N of Z" once
+// nothing is under way; hidden while there is nothing to count. The
+// numbers come from the downloader (download_manager.tally). --
+const meter = document.getElementById('meter');
+function renderTally(t) {
+    if (!t || !t.total) {
+        meter.classList.add('hidden');
+        return;
+    }
+    meter.textContent =
+        `${t.busy ? 'Downloading' : 'Downloaded'} ${t.done} of ${t.total}`;
+    meter.classList.remove('hidden');
+}
+
 // -- Backend push handlers --
-window.onDownloadsUpdated = renderDownloads;
+window.onDownloadsUpdated = (downloads, t) => {
+    renderDownloads(downloads);
+    renderTally(t);
+};
 window.onError = (msg) => alert(msg);
 
 // -- Choice pop-up: a package with more than one newer file. The queue is
@@ -209,6 +226,7 @@ downloadList.addEventListener('contextmenu', (e) => {
 // Initial load once pywebview is ready
 window.addEventListener('pywebviewready', () => {
     api().get_downloads().then(renderDownloads);
+    api().get_tally().then(renderTally);
     api().is_first_run().then(first => { if (first) openSettings(); });
 });
 

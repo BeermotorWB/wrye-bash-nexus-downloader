@@ -30,6 +30,11 @@ class State(Enum):
 
 FINISHED = (State.DONE, State.ERROR, State.CANCELLED, State.SKIPPED)
 
+# The meter beside the title counts these rows; Skipped, Cancelled and Waiting
+# rows download nothing. While any row is UNDER_WAY it says "Downloading".
+COUNTED = (State.QUEUED, State.DOWNLOADING, State.PAUSED, State.DONE, State.ERROR)
+UNDER_WAY = (State.QUEUED, State.DOWNLOADING, State.PAUSED, State.WAITING)
+
 
 class DownloadItem:
     def __init__(self, id: str, url: str, dest_dir: str, file_name: str, total_bytes: int,
@@ -428,6 +433,19 @@ class DownloadManager:
         if dest.exists():
             dest.unlink()
         part_path.rename(dest)
+
+
+def tally(items: list[DownloadItem], pending: int = 0) -> dict:
+    """The meter beside the title: "Downloading <done> of <total>" while busy,
+    "Downloaded <done> of <total>" after. total counts the COUNTED rows plus
+    pending, the files a Wrye Bash request or a collection will still add;
+    a failed download stays in it."""
+    states = [i.state for i in items]
+    return {
+        "done": states.count(State.DONE),
+        "total": sum(s in COUNTED for s in states) + pending,
+        "busy": pending > 0 or any(s in UNDER_WAY for s in states),
+    }
 
 
 def file_md5(path) -> str:

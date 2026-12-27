@@ -164,6 +164,9 @@ header #btn-cancel-queued { font-size: 13px; }
     to { transform: translateX(340%); }
 }
 
+header .header-title { display: flex; align-items: baseline; gap: 12px; }
+#meter { font-size: 13px; color: var(--text-secondary); }
+
 #notice {
     padding: 8px 16px;
     border-bottom: 1px solid var(--border);

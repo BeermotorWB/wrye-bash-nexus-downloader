@@ -256,3 +256,63 @@ def test_choice_without_a_window_is_skipped(window):
     window.api._update_downloads(_choice_req(window.folder))
     assert [a[0] for a in window.added] == ["upd-examplegame-11", "upd-examplegame-12"]
     assert window.api._answers == {}
+
+
+@pytest.fixture
+def meter(window, monkeypatch):
+    """Records the meter's pending count at each Nexus call and each row
+    added: (what, pending)."""
+    window.seen = []
+    real_waiting, real_skipped = window.api._show_waiting, window.api._dl_mgr.add_skipped
+
+    def waiting(label):
+        window.seen.append((label.split(", ")[-1], window.api._pending()))
+        return real_waiting(label)
+
+    def skipped(id, *args):
+        window.seen.append((id, window.api._pending()))
+        return real_skipped(id, *args)
+    monkeypatch.setattr(window.api, "_show_waiting", waiting)
+    monkeypatch.setattr(window.api._dl_mgr, "add_skipped", skipped)
+    monkeypatch.setattr(window.api._dl_mgr, "add",
+                        lambda id, *args: window.seen.append((id, window.api._pending())))
+    return window
+
+
+def test_meter_counts_each_file_once(meter):
+    """A file is pending until its row comes, then counted by its row."""
+    meter.api._update_downloads(_req(meter.folder, 11, 12))
+    assert meter.seen == [
+        ("2 updates for Wrye Bash", 0),
+        ("file 11", 2), ("file 11", 2), ("upd-examplegame-11", 1),
+        ("file 12", 1), ("file 12", 1), ("upd-examplegame-12", 0)]
+    assert meter.api._pending() == 0 and meter.api._requests == []
+
+
+def test_meter_drops_failed_and_counts_skipped_once(meter, tmp_path):
+    FakeClient.fail = {11: NexusAPIError(404, "No File Found")}
+    (tmp_path / "Mod 12_ new.7z").write_bytes(b"12345")
+    meter.api._update_downloads(_req(meter.folder, 11, 12, 13))
+    added = [s for s in meter.seen if s[0].startswith("upd-")]
+    assert added == [("upd-examplegame-12", 1), ("upd-examplegame-13", 0)]
+    assert meter.api._pending() == 0
+
+
+def test_meter_drops_the_rest_after_a_rate_limit(meter):
+    FakeClient.limit_at = 12
+    meter.api._update_downloads(_req(meter.folder, 11, 12, 13))
+    assert ("file 12", 2) in meter.seen
+    assert meter.api._pending() == 0 and meter.api._requests == []
+
+
+@pytest.mark.parametrize("answer, want", [
+    ([21, 22], [("upd-examplegame-11", 2), ("upd-examplegame-21", 2),
+                ("upd-examplegame-22", 1), ("upd-examplegame-12", 0)]),
+    ([], [("upd-examplegame-11", 2), ("upd-examplegame-12", 0)]),
+])
+def test_meter_counts_a_choice_as_its_checked_files(meter, popup, answer, want):
+    """Until it is answered a choice counts as one file; then as the files
+    checked."""
+    popup.answer = answer
+    meter.api._update_downloads(_choice_req(meter.folder))
+    assert [s for s in meter.seen if s[0].startswith("upd-")] == want

@@ -5,8 +5,10 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 import download_manager
-from download_manager import AUTOMATIC_RETRIES, DownloadManager, State
+from download_manager import AUTOMATIC_RETRIES, DownloadItem, DownloadManager, State, tally
 from tests.conftest import reply
 
 CONTENT = b"Nexus archive bytes. " * 1000
@@ -242,3 +244,31 @@ def test_nothing_starts_while_held(http_server, tmp_path):
     assert item.state == State.QUEUED and not srv.requests
     m.release()
     assert wait_finished(item).state == State.DONE
+
+
+def _rows(*states):
+    rows = []
+    for n, state in enumerate(states):
+        row = DownloadItem(str(n), "", "", f"File {n}.7z", 0)
+        row.state = state
+        rows.append(row)
+    return rows
+
+
+@pytest.mark.parametrize("states, pending, want", [
+    ((), 0, (0, 0, False)),
+    ((State.QUEUED, State.DOWNLOADING, State.DONE), 0, (1, 3, True)),
+    ((State.PAUSED,), 0, (0, 1, True)),
+    # a failed download stays in the total
+    ((State.DONE, State.DONE, State.ERROR), 0, (2, 3, False)),
+    # skipped, cancelled and waiting rows download nothing
+    ((State.DONE, State.SKIPPED, State.CANCELLED), 0, (1, 1, False)),
+    # but a row waiting for Nexus means something is under way
+    ((State.DONE, State.WAITING), 0, (1, 1, True)),
+    # files a request or collection will still add
+    ((State.DONE,), 4, (1, 5, True)),
+    ((), 2, (0, 2, True)),
+])
+def test_tally(states, pending, want):
+    t = tally(_rows(*states), pending)
+    assert (t["done"], t["total"], t["busy"]) == want

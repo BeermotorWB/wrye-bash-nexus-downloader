@@ -12,7 +12,8 @@ import webview
 
 import archive
 from config import Config
-from download_manager import FINISHED, DownloadManager, State, file_md5, safe_filename
+from download_manager import (FINISHED, DownloadManager, State, file_md5, safe_filename,
+                              tally)
 from modl_parser import parse_modl
 from nexus_client import NexusAPIError, NexusClient, RateLimitedError, RevisionModFile
 from nxm_parser import is_collection_url, parse_collection, parse_nxm
@@ -63,6 +64,20 @@ class CollectionRun:
                 return False
             self.next += 1
             return True
+
+    def left(self) -> int:
+        """Mods not queued yet, for the meter's total. Read without the
+        lock: the meter is drawn while the queuing loop holds it."""
+        return 0 if self.cancelled else len(self.todo) - self.next
+
+
+class FilesLeft:
+    """The files of a Wrye Bash request that are not in the list yet, for
+    the meter's total. A file leaves it just before its row is added, or
+    once it is clear it never will be."""
+
+    def __init__(self, n: int):
+        self.n = n
 
 
 class ExistingFiles:
@@ -119,6 +134,9 @@ class Api:
         # one choice pop-up at a time; its answer, by the pop-up's ID
         self._choice_lock = threading.Lock()
         self._answers: dict[str, list] = {}  # id -> [Event, answer]
+        # Wrye Bash requests still adding files to the list
+        self._req_lock = threading.Lock()
+        self._requests: list[FilesLeft] = []
 
     @property
     def _window(self):
@@ -127,6 +145,19 @@ class Api:
     # -- Downloads --
     def get_downloads(self):
         return [item.progress() for item in self._dl_mgr.items()]
+
+    def get_tally(self):
+        """The numbers for the meter beside the title (download_manager.tally)."""
+        return tally(self._dl_mgr.items(), self._pending())
+
+    def _pending(self) -> int:
+        """Files that Wrye Bash requests and collections will still add to
+        the list."""
+        with self._coll_lock:
+            runs = list(self._runs.values())
+        with self._req_lock:
+            n = sum(left.n for left in self._requests)
+        return n + sum(run.left() for run in runs)
 
     def pause(self, id: str):
         self._dl_mgr.pause(id)
@@ -388,45 +419,78 @@ class Api:
             self._emit_error(UPDATES_NEED_PREMIUM)
             return
         self._set_parallel_limit(premium)
-        for want in req.files:
-            if isinstance(want, Choice):
-                files = [(want.mod_id, f) for f in self._choose(want)]
-            else:
-                files = [want]
-            for mod_id, file_id in files:
-                if not self._queue_update(client, req, mod_id, file_id):
-                    return
+        left = FilesLeft(len(req.files))  # a Choice counts 1 until answered
+        with self._req_lock:
+            self._requests.append(left)
+        self._emit_progress()
+        try:
+            for want in req.files:
+                if isinstance(want, Choice):
+                    files = [(want.mod_id, f) for f in self._choose(want)]
+                    self._count_left(left, len(files) - 1)
+                    self._emit_progress()
+                else:
+                    files = [want]
+                for mod_id, file_id in files:
+                    if not self._queue_update(client, req, mod_id, file_id, left):
+                        return
+        finally:
+            with self._req_lock:
+                self._requests.remove(left)
+            self._emit_progress()
 
-    def _queue_update(self, client: NexusClient, req, mod_id: int, file_id: int) -> bool:
+    def _count_left(self, left: FilesLeft, change: int):
+        with self._req_lock:
+            left.n += change
+
+    def _queue_update(self, client: NexusClient, req, mod_id: int, file_id: int,
+                      left: FilesLeft) -> bool:
         """Queue one file of a request; False if the rest must not be tried.
         A file already in the folder is never overwritten unless the user
         says so in the Replace File pop-up, which comes before Nexus is asked
-        for a download link."""
-        with self._choice_lock:
-            pass  # nothing is asked of Nexus while a pop-up is up
-        label = f"{req.game} mod {mod_id}, file {file_id}"
-        info, go_on = self._from_nexus(
-            label, lambda: client.file_details(req.game, mod_id, file_id))
-        if info is None:
-            return go_on
-        name = safe_filename(info.file_name)
-        if not name:
-            self._emit_error(f"Nexus gave no file name for {label}.")
+        for a download link. The file leaves `left` just before its row is
+        added, so the meter never counts it twice, or on the way out if it
+        gets no row."""
+        settled = False
+
+        def settle():
+            nonlocal settled
+            settled = True
+            self._count_left(left, -1)
+        try:
+            with self._choice_lock:
+                pass  # nothing is asked of Nexus while a pop-up is up
+            label = f"{req.game} mod {mod_id}, file {file_id}"
+            info, go_on = self._from_nexus(
+                label, lambda: client.file_details(req.game, mod_id, file_id))
+            if info is None:
+                return go_on
+            name = safe_filename(info.file_name)
+            if not name:
+                self._emit_error(f"Nexus gave no file name for {label}.")
+                return True
+            id = f"upd-{req.game}-{file_id}"
+            path = os.path.join(req.folder, name)
+            if os.path.exists(path) and not self._replace(name):
+                settle()
+                self._dl_mgr.add_skipped(id, req.folder, name, os.path.getsize(path))
+                return True
+            links, go_on = self._from_nexus(
+                label, lambda: client.generate_download_link(req.game, mod_id, file_id))
+            if links is None:
+                return go_on
+            if not links:
+                self._emit_error(f"Nexus gave no download link for {label}.")
+                return True
+            settle()
+            if not self._add_update(id, links[0].uri, req.folder, name,
+                                    info.size_in_bytes or 0):
+                self._emit_progress()
             return True
-        id = f"upd-{req.game}-{file_id}"
-        path = os.path.join(req.folder, name)
-        if os.path.exists(path) and not self._replace(name):
-            self._dl_mgr.add_skipped(id, req.folder, name, os.path.getsize(path))
-            return True
-        links, go_on = self._from_nexus(
-            label, lambda: client.generate_download_link(req.game, mod_id, file_id))
-        if links is None:
-            return go_on
-        if not links:
-            self._emit_error(f"Nexus gave no download link for {label}.")
-            return True
-        self._add_update(id, links[0].uri, req.folder, name, info.size_in_bytes or 0)
-        return True
+        finally:
+            if not settled:
+                settle()
+                self._emit_progress()
 
     def _from_nexus(self, label: str, call):
         """call() with a Waiting row for label. Returns (answer, go_on): the
@@ -485,15 +549,17 @@ class Api:
                    if isinstance(a, int) and not isinstance(a, bool)}
         return [i for i in choice.file_ids() if i in checked]
 
-    def _add_update(self, id: str, url: str, folder: str, name: str, size: int):
+    def _add_update(self, id: str, url: str, folder: str, name: str, size: int) -> bool:
         """Queue a download into folder, unless it is in the list already and
-        not finished. _queue_update has asked before replacing a file."""
+        not finished; False then. _queue_update has asked before replacing a
+        file."""
         with self._upd_lock:
             key = (os.path.normcase(folder), name.lower())
             if any((os.path.normcase(i.dest_dir), i.file_name.lower()) == key
                    and i.state not in FINISHED for i in self._dl_mgr.items()):
-                return
+                return False
             self._dl_mgr.add(id, url, folder, name, size)
+            return True
 
     # -- Collections --
     def _start_collection_download(self, link):
@@ -601,6 +667,7 @@ class Api:
         finally:
             with self._coll_lock:
                 self._runs.pop(id(run), None)
+            self._emit_progress()  # mods it stopped before leave the meter
 
     def _queue_collection_mods(self, client: NexusClient, rev, rev_files, run: CollectionRun):
         """Queue the collection's remaining mods, one API round trip each."""
@@ -621,11 +688,11 @@ class Api:
                     self._emit_error(f'Stopped queuing "{name}": {PREMIUM_NEEDED}')
                     return
                 self._emit_error(f"Failed to get download link for {p.label}: {e}")
-                if not run.skip():
+                if not self._skip_mod(run):
                     return
                 continue
             if not links:
-                if not run.skip():
+                if not self._skip_mod(run):
                     return
                 continue
 
@@ -637,16 +704,23 @@ class Api:
                 return
             except Exception as e:
                 self._emit_error(f"Failed to get info for {p.label}: {e}")
-                if not run.skip():
+                if not self._skip_mod(run):
                     return
                 continue
 
-            # queue it, unless "Cancel all queued" listed it as cancelled meanwhile
+            # queue it, unless "Cancel all queued" listed it as cancelled
+            # meanwhile; it leaves the meter's pending count as its row comes
             with run.lock:
                 if run.cancelled:
                     return
-                self._dl_mgr.add(str(uid), links[0].uri, run.dest_dir, file_name, size, p.md5)
                 run.next += 1
+                self._dl_mgr.add(str(uid), links[0].uri, run.dest_dir, file_name, size, p.md5)
+
+    def _skip_mod(self, run: CollectionRun) -> bool:
+        """run.skip(), and redraw: the mod leaves the meter's total."""
+        go_on = run.skip()
+        self._emit_progress()
+        return go_on
 
     def _collection_file_name(self, client: NexusClient, rf: RevisionModFile | None,
                               p: PendingMod, cdn_url: str) -> tuple[str, int, int]:
@@ -700,8 +774,11 @@ class Api:
     def _emit_progress(self):
         w = self._window
         if w:
-            rows = json.dumps(self.get_downloads())
-            w.evaluate_js(f"window.onDownloadsUpdated && window.onDownloadsUpdated({rows})")
+            items = self._dl_mgr.items()
+            rows = json.dumps([item.progress() for item in items])
+            meter = json.dumps(tally(items, self._pending()))
+            w.evaluate_js(
+                f"window.onDownloadsUpdated && window.onDownloadsUpdated({rows}, {meter})")
 
     def _show_choice(self, id: str, choice: Choice) -> bool:
         """Open the choice pop-up; False if there is no window to show it."""

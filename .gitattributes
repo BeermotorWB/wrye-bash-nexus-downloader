@@ -1,0 +1,3 @@
+# Text files are checked out with LF on every machine, so the files a
+# build on GitHub's Windows machine bundles match a local build.
+* text=auto eol=lf
